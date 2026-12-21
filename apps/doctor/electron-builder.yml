@@ -1,0 +1,26 @@
+appId: ai.doctor.desktop
+productName: DOCTOR
+directories:
+  output: release/${version}
+  buildResources: build
+files:
+  - out/**
+  - package.json
+asarUnpack:
+  - out/renderer/mediapipe/**
+mac:
+  target: [dmg, zip]
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  extendInfo:
+    NSCameraUsageDescription: DOCTOR uses the camera locally to follow your face. No frames leave this computer.
+    NSMicrophoneUsageDescription: DOCTOR uses the microphone when you talk to it.
+win:
+  target: [nsis]
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+linux:
+  target: [AppImage, deb]
+  category: Utility
+publish: null

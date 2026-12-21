@@ -24,6 +24,7 @@ Why it is built this way: [`docs/WHY.md`](docs/WHY.md). How it works:
 | `packages/sdk/`, `packages/middleware/`, `packages/shared/contracts/`, `shared/provider-catalog/` | SDKs, framework middleware, JSON schemas and OpenAPI, provider prices |
 | `packages/pi-extension/`, `packages/subagent-tax/`, `packages/device-auth/`, `integrations/` | Pi extension, harness-prefix benchmark, device login, framework recipes |
 | `extension/` | MV3 browser extension |
+| `apps/doctor/` | DOCTOR desktop assistant UI (Electron + React); standalone npm project, not in the pnpm workspace |
 | `evals/`, `benchmarks/`, `tests/` | Three-arm skill evals, API benchmarks, repository tests |
 | `deploy/`, `Dockerfile` | Shared proxy deployment (Kubernetes, ECS) and its image |
 | `docs/` | Technical manual, published benchmark write-ups, release notes |

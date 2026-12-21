@@ -1,0 +1,6 @@
+out
+dist
+release
+node_modules
+src/renderer/public/mediapipe
+package-lock.json

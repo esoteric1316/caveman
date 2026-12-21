@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EyeAnimator, approach, blinkCurve, type EyeInputs } from './animator';
+import { EyeAnimator, MOODS, approach, blinkCurve, rippleFor, type EyeInputs } from './animator';
 import { EMOTION_EXPRESSION, STATE_EXPRESSION, faceDilation, targetExpression } from './expression';
 
 const inputs = (over: Partial<EyeInputs> = {}): EyeInputs => ({
@@ -152,5 +152,66 @@ describe('animator', () => {
     const a = run(new EyeAnimator(seeded(1)), 2, inputs({ gazeMode: 'face', faceSize: 0.5 }));
     const b = run(new EyeAnimator(seeded(1)), 2, inputs({ gazeMode: 'mouse', faceSize: 0.5 }));
     expect(a.pupil).toBeGreaterThan(b.pupil);
+  });
+
+  it('drifts between half-lidded and wide open while idle', () => {
+    const anim = new EyeAnimator(seeded(19));
+    const input = inputs({ reducedMotion: false });
+    anim.update(0, input);
+    let min = 2;
+    let max = 0;
+    for (let i = 0; i < 60 * 60; i++) {
+      const f = anim.update(1 / 60, input);
+      if (f.openU > 0.3) min = Math.min(min, f.openU); // ignore blinks
+      max = Math.max(max, f.openU);
+    }
+    expect(min).toBeLessThan(0.7);
+    expect(max).toBeGreaterThan(1.2);
+  });
+
+  it('does not drift in reduced motion or while thinking', () => {
+    const a = run(new EyeAnimator(seeded(19)), 30, inputs({ reducedMotion: true }));
+    expect(a.openU).toBeGreaterThan(0.9);
+    const b = run(
+      new EyeAnimator(seeded(19)),
+      30,
+      inputs({ reducedMotion: false, state: 'thinking' }),
+    );
+    expect(b.openU).toBeGreaterThan(0.6);
+    expect(b.openU).toBeLessThan(0.8);
+  });
+
+  it('shows the vibration arcs only when the eye is wide', () => {
+    expect(rippleFor(1)).toBe(0);
+    expect(rippleFor(0.6)).toBe(0);
+    expect(rippleFor(1.3)).toBe(1);
+    expect(MOODS.some((m) => rippleFor(m.open) > 0.9)).toBe(true);
+    const wide = run(new EyeAnimator(seeded(4)), 1.5, inputs({ overrides: { open: 1.3 } }));
+    expect(wide.ripple).toBeGreaterThan(0.8);
+    const narrow = run(new EyeAnimator(seeded(4)), 1.5, inputs({ overrides: { open: 0.6 } }));
+    expect(narrow.ripple).toBe(0);
+  });
+
+  it('produces short glitch slices through the eye, never in reduced motion', () => {
+    const anim = new EyeAnimator(seeded(23));
+    const input = inputs({ reducedMotion: false, vhs: 1 });
+    anim.update(0, input);
+    let frames = 0;
+    let longest = 0;
+    let run = 0;
+    for (let i = 0; i < 60 * 30; i++) {
+      const f = anim.update(1 / 60, input);
+      if (f.glitchAmount > 0) {
+        frames++;
+        run++;
+        longest = Math.max(longest, run);
+        expect(Math.abs(f.glitchY - 300)).toBeLessThanOrEqual(0.56 * 200);
+      } else run = 0;
+    }
+    expect(frames).toBeGreaterThan(0);
+    expect(longest).toBeLessThanOrEqual(12); // a few frames, not a lasting tear
+    const calm = new EyeAnimator(seeded(23));
+    for (let i = 0; i < 60 * 30; i++)
+      expect(calm.update(1 / 60, inputs({ vhs: 1 })).glitchAmount).toBe(0);
   });
 });

@@ -51,8 +51,13 @@ export interface EyeFrame {
   noise: number;
   flicker: number;
   seed: number;
-  streakY: number;
-  streakAmount: number;
+  /** 0..1 strength of the vibration arcs; follows how wide the eye is open. */
+  ripple: number;
+  /** Horizontal glitch slice: center y, half height and sideways shift, all in CSS px. */
+  glitchY: number;
+  glitchH: number;
+  glitchShift: number;
+  glitchAmount: number;
   time: number;
 }
 
@@ -64,6 +69,20 @@ const smoothstep = (a: number, b: number, x: number): number => {
   const t = clamp((x - a) / (b - a), 0, 1);
   return t * t * (3 - 2 * t);
 };
+
+/**
+ * Lid "moods" the eye drifts between while idle, matching the reference frames:
+ * half-lidded, relaxed and wide open (wide brings out the vibration arcs).
+ */
+export const MOODS = [
+  { open: 0.6, weight: 3 },
+  { open: 0.85, weight: 3 },
+  { open: 1.0, weight: 2 },
+  { open: 1.3, weight: 3 },
+] as const;
+
+/** Arc strength for a given lid openness: none below ~1.06, full at ~1.24. */
+export const rippleFor = (open: number): number => smoothstep(1.06, 1.24, open);
 
 const BLINK_CLOSE = 0.075;
 const BLINK_HOLD = 0.02;
@@ -112,16 +131,22 @@ export class EyeAnimator {
   private thinkingSide = 1;
   private lastState: AssistantState = 'idle';
 
-  private nextStreakAt: number;
-  private streakStart = -1;
-  private streakDuration = 0.3;
-  private streakY0 = 0;
+  private mood = 1;
+  private moodTarget = 1;
+  private nextMoodAt = 2.5;
+
+  private nextGlitchAt: number;
+  private glitchEnd = -1;
+  private nextGlitchJumpAt = 0;
+  private glitchY = 0;
+  private glitchH = 0;
+  private glitchShift = 0;
   private seed = 0;
   private nextSeedAt = 0;
 
   constructor(private readonly random: () => number = Math.random) {
     this.nextBlinkAt = this.rand(2, 5);
-    this.nextStreakAt = this.rand(4, 10);
+    this.nextGlitchAt = this.rand(2, 6);
     this.frame = this.emptyFrame();
   }
 
@@ -191,12 +216,20 @@ export class EyeAnimator {
       if (input.state === 'speaking') this.stressKick = 1;
     }
     this.stressKick = approach(this.stressKick, 0, dt, 0.12);
-    let openTarget = input.overrides?.open ?? expr.open;
+    // Idle and listening drift between half-lidded and wide open.
+    const moody = !reduced && (input.state === 'idle' || input.state === 'listening');
+    if (moody && t >= this.nextMoodAt) {
+      this.moodTarget = this.pickMood(input.state === 'listening');
+      this.nextMoodAt = t + this.rand(2.8, 6.5);
+    }
+    if (!moody) this.moodTarget = 1;
+    this.mood = approach(this.mood, this.moodTarget, dt, 0.32);
+    let openTarget = input.overrides?.open ?? expr.open * this.mood;
     if (input.state === 'speaking') {
       openTarget += 0.06 * this.stressKick;
       if (!reduced) openTarget += 0.02 * Math.sin(t * 5.3) * Math.sin(t * 2.1);
     }
-    this.open = approach(this.open, clamp(openTarget, 0, 1.3), dt, 0.15);
+    this.open = approach(this.open, clamp(openTarget, 0, 1.4), dt, 0.15);
 
     // ---- Gaze -----------------------------------------------------------
     let gx = input.gaze.x;
@@ -271,20 +304,29 @@ export class EyeAnimator {
     // ---- VHS ------------------------------------------------------------
     const vhs = clamp(input.vhs, 0, 1);
     this.noise = approach(this.noise, input.state === 'error' ? 0.55 : 0, dt, 0.4);
-    let streakAmount = 0;
+    // Glitch slices: short bursts (a few frames) where a band of the picture shifts sideways.
+    let glitchAmount = 0;
     if (!reduced && vhs > 0) {
-      if (this.streakStart < 0 && t >= this.nextStreakAt) {
-        this.streakStart = t;
-        this.streakDuration = this.rand(0.22, 0.45);
-        this.streakY0 = this.rand(0.1, 0.9);
+      if (this.glitchEnd < 0 && t >= this.nextGlitchAt) {
+        this.glitchEnd = t + this.rand(0.06, 0.18);
+        this.nextGlitchJumpAt = t;
       }
-      if (this.streakStart >= 0) {
-        const p = (t - this.streakStart) / this.streakDuration;
-        if (p >= 1) {
-          this.streakStart = -1;
-          this.nextStreakAt = t + this.rand(4, 11);
+      if (this.glitchEnd >= 0) {
+        if (t >= this.glitchEnd) {
+          this.glitchEnd = -1;
+          // More frequent when the VHS look is stronger or the eye is in error.
+          const rate = 0.6 + vhs + this.noise * 2;
+          this.nextGlitchAt = t + this.rand(2.5, 8) / rate;
         } else {
-          streakAmount = Math.sin(Math.PI * p) * vhs;
+          if (t >= this.nextGlitchJumpAt) {
+            const { cy, halfWidth } = input.layout;
+            // Slices cut through the eye, like the reference frames.
+            this.glitchY = cy + this.rand(-0.55, 0.45) * halfWidth;
+            this.glitchH = this.rand(0.012, 0.07) * halfWidth;
+            this.glitchShift = (this.random() < 0.5 ? -1 : 1) * this.rand(6, 26) * vhs;
+            this.nextGlitchJumpAt = t + 0.045;
+          }
+          glitchAmount = 1;
         }
       }
     }
@@ -303,7 +345,9 @@ export class EyeAnimator {
     f.gazeX = this.gazeX;
     f.gazeY = this.gazeY;
     f.openU = Math.max(0, this.open * (1 - blink));
-    f.openL = Math.max(0, (0.55 + 0.45 * Math.min(this.open, 1.1)) * (1 - 0.8 * blink));
+    // The lower lid follows a little: up when narrowed, down when wide (rounder eye).
+    const lower = 0.55 + 0.45 * Math.min(this.open, 1.1) + Math.max(0, this.open - 1.1) * 1.6;
+    f.openL = Math.max(0, lower * (1 - 0.8 * blink));
     f.pupil = this.pupil;
     f.tilt = this.tilt;
     f.shiftX = this.shiftX;
@@ -312,10 +356,24 @@ export class EyeAnimator {
     f.noise = this.noise;
     f.flicker = flicker;
     f.seed = this.seed;
-    f.streakY = this.streakStart >= 0 ? this.streakY0 + (t - this.streakStart) * 0.05 : 0;
-    f.streakAmount = streakAmount;
+    f.ripple = rippleFor(this.open) * (1 - blink);
+    f.glitchY = this.glitchY;
+    f.glitchH = this.glitchH;
+    f.glitchShift = this.glitchShift;
+    f.glitchAmount = glitchAmount;
     f.time = t;
     return f;
+  }
+
+  private pickMood(listening: boolean): number {
+    const weights = MOODS.map((m) => (listening && m.open < 0.9 ? m.weight * 0.3 : m.weight));
+    const total = weights.reduce((a, b) => a + b, 0);
+    let r = this.random() * total;
+    for (let i = 0; i < MOODS.length; i++) {
+      r -= weights[i]!;
+      if (r <= 0) return MOODS[i]!.open;
+    }
+    return 1;
   }
 
   private rand(lo: number, hi: number): number {
@@ -339,8 +397,11 @@ export class EyeAnimator {
       noise: 0,
       flicker: 0,
       seed: 0,
-      streakY: 0,
-      streakAmount: 0,
+      ripple: 0,
+      glitchY: 0,
+      glitchH: 0,
+      glitchShift: 0,
+      glitchAmount: 0,
       time: 0,
     };
   }

@@ -1,5 +1,5 @@
 import type { EyeFrame } from './animator';
-import { LOOK } from './look';
+import { LOOK, lidShape, upperFlatness } from './look';
 import { FRAGMENT_SHADER, VERTEX_SHADER } from './shader';
 
 export interface EyeSurface {
@@ -25,7 +25,8 @@ const UNIFORMS = [
   'u_noise',
   'u_flicker',
   'u_seed',
-  'u_streak',
+  'u_ripple',
+  'u_glitch',
   'u_opaque',
 ] as const;
 
@@ -147,7 +148,14 @@ export class WebGLEyeSurface implements EyeSurface {
     gl.uniform1f(u.u_noise, f.noise);
     gl.uniform1f(u.u_flicker, f.flicker);
     gl.uniform1f(u.u_seed, f.seed);
-    gl.uniform2f(u.u_streak, H - f.streakY * H, f.streakAmount);
+    gl.uniform1f(u.u_ripple, f.ripple);
+    gl.uniform4f(
+      u.u_glitch,
+      H - f.glitchY * d,
+      Math.max(1, f.glitchH * d),
+      f.glitchShift * d,
+      f.glitchAmount,
+    );
     gl.uniform1f(u.u_opaque, this.transparent ? 0 : 1);
     if (this.transparent) {
       gl.clearColor(0, 0, 0, 0);
@@ -208,12 +216,15 @@ export class Canvas2DEyeSurface implements EyeSurface {
     ctx.translate(f.cx + f.shiftX * W, f.cy - f.shiftY * W);
     ctx.rotate(-f.tilt);
     ctx.scale(W, W);
-    const shape = (x: number): number => Math.max(0, 1 - x * x) ** 0.82;
+    const shape = (x: number): number => lidShape(x, f.ripple);
+    const flat = upperFlatness(f.openU);
     const closed = (x: number): number => -0.07 * shape(x);
     const up = (x: number): number =>
-      closed(x) + (LOOK.upperLidHeight * shape(x) * (1 + 0.05 * x) - closed(x)) * f.openU;
+      closed(x) +
+      (LOOK.upperLidHeight * (1 + 0.15 * f.ripple) * lidShape(x, f.ripple, flat) - closed(x)) *
+        f.openU;
     const low = (x: number): number =>
-      closed(x) + (-LOOK.lowerLidHeight * shape(x) * (1 - 0.06 * x) - closed(x)) * f.openL;
+      closed(x) + (-LOOK.lowerLidHeight * shape(x) - closed(x)) * f.openL;
     const path = new Path2D();
     const steps = 48;
     for (let i = 0; i <= steps; i++) {
@@ -226,28 +237,59 @@ export class Canvas2DEyeSurface implements EyeSurface {
       path.lineTo(x, -low(x));
     }
     path.closePath();
+
+    // Vibration arcs when wide open.
+    if (f.ripple > 0.01) {
+      ctx.strokeStyle = rgb(LOOK.ripple, 0.45 * f.ripple);
+      ctx.lineWidth = 0.012;
+      const ryUp = 0.16 + Math.max(up(0), 0.05);
+      const ryLo = 0.14 + Math.max(-low(0), 0.05);
+      for (let k = 0; k < 4; k++) {
+        const e = 1.08 + 0.1 * k;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, e / 0.93, e * ryUp, 0, Math.PI * 1.2, Math.PI * 1.8);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.ellipse(0, 0, e / 0.93, e * ryLo, 0, Math.PI * 0.2, Math.PI * 0.8);
+        ctx.stroke();
+      }
+    }
+
     ctx.save();
     ctx.clip(path);
     ctx.fillStyle = rgb(LOOK.sclera);
     ctx.fillRect(-1, -1, 2, 2);
     const ix = f.gazeX * LOOK.gazeRange[0];
     const iy = f.gazeY * LOOK.gazeRange[1];
-    ctx.fillStyle = rgb(LOOK.iris);
+    ctx.fillStyle = rgb(LOOK.irisRim);
     ctx.beginPath();
     ctx.arc(ix, iy, LOOK.irisRadius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = rgb(LOOK.iris);
+    ctx.beginPath();
+    ctx.arc(ix, iy, LOOK.irisRadius - 0.02, 0, Math.PI * 2);
     ctx.fill();
     const pr = LOOK.pupilRadius * f.pupil;
     ctx.fillStyle = rgb(LOOK.pupil);
     ctx.beginPath();
     ctx.arc(ix, iy, pr, 0, Math.PI * 2);
     ctx.fill();
+    // Upper-lid shadow.
+    const shadow = ctx.createLinearGradient(0, -up(0), 0, -up(0) + 0.25);
+    shadow.addColorStop(0, rgb(LOOK.lidShadow, 0.7));
+    shadow.addColorStop(1, rgb(LOOK.lidShadow, 0));
+    ctx.fillStyle = shadow;
+    ctx.fillRect(-1, -1, 2, 2);
+    const hx = ix + pr * 0.5 + 0.04;
+    const hy = iy - pr * 0.55 - 0.05;
     ctx.fillStyle = rgb(LOOK.highlight);
     ctx.beginPath();
-    ctx.arc(ix + pr * 0.62 + 0.03, iy - pr * 0.62 - 0.035, LOOK.highlightRadius, 0, Math.PI * 2);
+    ctx.arc(hx, hy, LOOK.highlightRadius, 0, Math.PI * 2);
+    ctx.arc(hx + 0.06, hy + 0.055, LOOK.highlight2Radius, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
     ctx.strokeStyle = rgb(LOOK.lidLine);
-    ctx.lineWidth = 0.02;
+    ctx.lineWidth = 0.018;
     ctx.stroke(path);
     ctx.restore();
   }

@@ -2,6 +2,53 @@ import { useEffect, useRef } from 'react';
 import { EyeAnimator, type EyeInputs } from './animator';
 import { createEyeSurface, type EyeSurface } from './renderers';
 
+/**
+ * Watches frame intervals and lowers the render scale when frames run long,
+ * raising it again when there is headroom. Exported for tests.
+ */
+export class RenderQuality {
+  scale = 1;
+  private frames = 0;
+  private total = 0;
+  private good = 0;
+  private warmup = 30;
+
+  constructor(private readonly targetMs: number) {}
+
+  reset(): void {
+    this.frames = 0;
+    this.total = 0;
+    this.warmup = 30;
+  }
+
+  /** Records one frame interval (ms). Returns true when the scale changed. */
+  sample(ms: number): boolean {
+    if (this.warmup > 0) {
+      this.warmup--;
+      return false;
+    }
+    if (!Number.isFinite(ms) || ms <= 0 || ms > 250) return false;
+    this.frames++;
+    this.total += ms;
+    if (this.frames < 45) return false;
+    const avg = this.total / this.frames;
+    this.frames = 0;
+    this.total = 0;
+    const target = Math.max(this.targetMs, 1000 / 60);
+    if (avg > target * 1.2 && this.scale > 0.5) {
+      this.scale = Math.max(0.5, this.scale - 0.15);
+      this.good = 0;
+      return true;
+    }
+    if (avg < target * 1.05 && this.scale < 1 && ++this.good >= 4) {
+      this.scale = Math.min(1, this.scale + 0.1);
+      this.good = 0;
+      return true;
+    }
+    return false;
+  }
+}
+
 export interface EyeViewProps {
   /** Called once per frame; must be cheap and must not trigger React renders. */
   getInputs: (size: { width: number; height: number }) => EyeInputs;
@@ -47,7 +94,10 @@ export function EyeView({
 
     const animator = new EyeAnimator();
     let size = { width: host.clientWidth, height: host.clientHeight };
-    const dpr = (): number => Math.min(window.devicePixelRatio || 1, maxDpr);
+    // Adaptive render scale: drops the internal resolution if a machine cannot keep
+    // up, so the animation stays smooth (the canvas is stretched by CSS).
+    const quality = new RenderQuality(maxFps ? 1000 / maxFps : 1000 / 60);
+    const dpr = (): number => Math.min(window.devicePixelRatio || 1, maxDpr) * quality.scale;
     surface.resize(size.width, size.height, dpr());
 
     const observer = new ResizeObserver((entries) => {
@@ -69,6 +119,7 @@ export function EyeView({
       lastDraw = now;
       const dt = (now - last) / 1000;
       last = now;
+      if (quality.sample(dt * 1000)) surface.resize(size.width, size.height, dpr());
       try {
         const frame = animator.update(dt, inputsRef.current(size));
         surface.draw(frame);
@@ -79,6 +130,7 @@ export function EyeView({
 
     const start = (): void => {
       if (raf) return;
+      quality.reset();
       last = performance.now();
       raf = requestAnimationFrame(tick);
     };

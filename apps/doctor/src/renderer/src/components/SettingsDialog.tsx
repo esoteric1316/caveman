@@ -4,6 +4,7 @@ import { PROVIDERS, findProvider } from '../ai/registry';
 import type { Voice } from '../ai/types';
 import { bridge, isElectron } from '../lib/bridge';
 import { useController } from '../lib/ControllerContext';
+import { ProactiveGate, talkativenessLabel } from '../state/proactive';
 import { useApp } from '../state/store';
 import { PERMISSION_LABEL } from '../tools/ToolRunner';
 import { CloseIcon } from './Icons';
@@ -148,6 +149,7 @@ export function SettingsDialog(): React.JSX.Element | null {
   if (!open) return null;
   const update = (patch: Parameters<typeof controller.updateSettings>[0]): void =>
     void controller.updateSettings(patch);
+  const talk = settings.autonomy.talkativeness;
   const close = (): void => useApp.setState({ settingsOpen: false });
 
   return (
@@ -193,7 +195,7 @@ export function SettingsDialog(): React.JSX.Element | null {
           <p className="setting-hint mono">
             {descriptor.description}
             {!settings.providerChosen &&
-              ' Chosen automatically: DeepSeek when its key is available, otherwise the mock.'}
+              ' Chosen automatically: Gemini, then DeepSeek, whichever has a key; without a key, the mock.'}
           </p>
           {descriptor.needsBaseUrl && (
             <>
@@ -239,6 +241,70 @@ export function SettingsDialog(): React.JSX.Element | null {
           ) : (
             <p className="setting-hint mono">This provider needs no API key.</p>
           )}
+
+          <h3 className="mono">Computer control</h3>
+          <Toggle
+            label="Let DOCTOR use this computer"
+            hint="Open apps and files, read folders and files, look at the screen, run commands. Anything that changes something asks you first. What it reads is sent to the AI provider. Every use is listed under Activity."
+            checked={settings.computerControl}
+            onChange={(v) => update({ computerControl: v })}
+          />
+
+          <h3 className="mono">Proactive mode</h3>
+          <Toggle
+            label="Let DOCTOR speak first"
+            hint="Watching is free and happens on this computer. When something notable happens, the AI provider gets a short note, and one small picture if it can see, and may answer with a line."
+            checked={settings.autonomy.enabled}
+            onChange={(v) => update({ autonomy: { ...settings.autonomy, enabled: v } })}
+          />
+          <label className="setting-row">
+            <span>
+              <span className="setting-label">Talkativeness</span>
+              <span className="setting-hint mono">
+                {talk <= 0
+                  ? 'Silent: never speaks first.'
+                  : `${talkativenessLabel(talk)}: at most ${ProactiveGate.perHour(talk)} questions to the AI an hour, ${Math.round(ProactiveGate.gapMs(talk) / 6000) / 10} min apart.`}
+              </span>
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={Math.round(talk * 100)}
+              disabled={!settings.autonomy.enabled}
+              onChange={(e) =>
+                update({
+                  autonomy: { ...settings.autonomy, talkativeness: Number(e.target.value) / 100 },
+                })
+              }
+              aria-valuetext={talkativenessLabel(talk)}
+            />
+          </label>
+          <Toggle
+            label="Notice screen changes"
+            hint={
+              settings.permissions.screen
+                ? 'Compares tiny thumbnails in memory.'
+                : 'Needs Screen access (Permissions, below).'
+            }
+            checked={settings.autonomy.watchScreen}
+            onChange={(v) => update({ autonomy: { ...settings.autonomy, watchScreen: v } })}
+          />
+          <Toggle
+            label="Notice voices"
+            hint="Keeps the microphone open while proactive mode is on. Only loudness is used."
+            checked={settings.autonomy.watchSound}
+            onChange={(v) => update({ autonomy: { ...settings.autonomy, watchSound: v } })}
+          />
+
+          <h3 className="mono">Wake word</h3>
+          <Toggle
+            label="Listen for “Doctor” or “Harley”"
+            hint="Recognized on this computer; keeps the microphone open. What you say after it goes the same way as the mic button."
+            checked={settings.wakeWord}
+            onChange={(v) => update({ wakeWord: v })}
+          />
 
           <h3 className="mono">Voice</h3>
           <label className="setting-row">
@@ -287,7 +353,7 @@ export function SettingsDialog(): React.JSX.Element | null {
           <h3 className="mono">Camera</h3>
           <Toggle
             label="Face tracking"
-            hint="Runs locally with MediaPipe. No frames leave this computer."
+            hint="Runs on this computer with MediaPipe. A single frame goes to the AI provider only in proactive mode."
             checked={settings.faceTracking}
             onChange={(v) => update({ faceTracking: v })}
           />

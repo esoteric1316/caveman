@@ -104,6 +104,7 @@ export function App(): React.JSX.Element {
       stressToken: s.stressToken,
       wordToken: s.wordToken,
       blinkToken: s.blinkToken + localBlinks.current,
+      alertToken: s.alertToken,
       overrides: s.dev.enabled
         ? {
             open: s.dev.open ?? undefined,

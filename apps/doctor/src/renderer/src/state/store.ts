@@ -55,10 +55,12 @@ export interface AppState {
   face: FaceSample | null;
   faceTrackingActive: boolean;
   cameraStream: MediaStream | null;
-  recording: null | 'toggle' | 'ptt';
+  /** wake: started by the wake word, ends by itself after a pause. */
+  recording: null | 'toggle' | 'ptt' | 'wake';
   stressToken: number;
   wordToken: number;
   blinkToken: number;
+  alertToken: number;
   systemReducedMotion: boolean;
 }
 
@@ -105,6 +107,7 @@ export const initialAppState = (): AppState => ({
   stressToken: 0,
   wordToken: 0,
   blinkToken: 0,
+  alertToken: 0,
   systemReducedMotion: false,
 });
 
@@ -161,10 +164,17 @@ export function patchMessage(
 let confirmSeq = 0;
 const resolvers = new Map<number, (ok: boolean) => void>();
 
-export function requestConfirm(request: ConfirmRequest): Promise<boolean> {
+/** Asks the user. Aborting the signal (the turn was stopped) counts as "no". */
+export function requestConfirm(request: ConfirmRequest, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
   const id = ++confirmSeq;
   return new Promise((resolve) => {
-    resolvers.set(id, resolve);
+    const onAbort = (): void => resolveConfirm(id, false);
+    resolvers.set(id, (ok) => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(ok);
+    });
+    signal?.addEventListener('abort', onAbort, { once: true });
     useApp.setState((s) => ({ confirms: [...s.confirms, { ...request, id }] }));
   });
 }
@@ -204,5 +214,7 @@ export function eyeExpression(s: AppState): {
       intensity: s.dev.intensity,
     };
   }
-  return { state: s.machine.status, emotion: s.emotion, intensity: s.intensity };
+  // About to speak unprompted: the face changes before the words come.
+  const state = s.attending && s.machine.status !== 'error' ? 'speaking' : s.machine.status;
+  return { state, emotion: s.emotion, intensity: s.intensity };
 }

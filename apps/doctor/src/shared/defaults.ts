@@ -10,6 +10,9 @@ export const DEFAULT_SETTINGS: Settings = {
   showWebcamPreview: true,
   widgetEnabled: true,
   launchOnStartup: false,
+  autonomy: { enabled: false, talkativeness: 0.4, watchScreen: true, watchSound: true },
+  computerControl: false,
+  wakeWord: false,
   permissions: { screen: false, filesystem: false, network: true, system: true, ai: true },
 };
 
@@ -30,6 +33,10 @@ export function sanitizeSettings(input: unknown, base: Settings = DEFAULT_SETTIN
   const perms = (
     raw.permissions && typeof raw.permissions === 'object' ? raw.permissions : {}
   ) as Record<string, unknown>;
+  const autonomy = (raw.autonomy && typeof raw.autonomy === 'object' ? raw.autonomy : {}) as Record<
+    string,
+    unknown
+  >;
   const reduced = raw.reducedMotion;
   return {
     provider: {
@@ -46,6 +53,14 @@ export function sanitizeSettings(input: unknown, base: Settings = DEFAULT_SETTIN
     showWebcamPreview: bool(raw.showWebcamPreview, base.showWebcamPreview),
     widgetEnabled: bool(raw.widgetEnabled, base.widgetEnabled),
     launchOnStartup: bool(raw.launchOnStartup, base.launchOnStartup),
+    autonomy: {
+      enabled: bool(autonomy.enabled, base.autonomy.enabled),
+      talkativeness: clamp01(autonomy.talkativeness, base.autonomy.talkativeness),
+      watchScreen: bool(autonomy.watchScreen, base.autonomy.watchScreen),
+      watchSound: bool(autonomy.watchSound, base.autonomy.watchSound),
+    },
+    computerControl: bool(raw.computerControl, base.computerControl),
+    wakeWord: bool(raw.wakeWord, base.wakeWord),
     permissions: {
       screen: bool(perms.screen, base.permissions.screen),
       filesystem: bool(perms.filesystem, base.permissions.filesystem),
@@ -64,6 +79,7 @@ export function mergeSettings(current: Settings, patch: unknown): Settings {
       ...current,
       ...p,
       provider: { ...current.provider, ...(p.provider ?? {}) },
+      autonomy: { ...current.autonomy, ...(p.autonomy ?? {}) },
       permissions: { ...current.permissions, ...(p.permissions ?? {}) },
     },
     current,

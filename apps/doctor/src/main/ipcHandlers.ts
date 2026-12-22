@@ -1,11 +1,16 @@
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import os from 'node:os';
-import { app, desktopCapturer, dialog, ipcMain, screen } from 'electron';
+import { app, dialog, ipcMain, shell } from 'electron';
 import type { InvokeChannel, InvokeChannels, SendChannel, SendChannels } from '@shared/ipc';
 import type { PickedFile, Result } from '@shared/types';
+import { capturePrimary, screenshotForModel } from './screenshot';
 import type { SecretStore } from './secrets';
 import type { SettingsStore } from './settingsStore';
+import type { SpeechService } from './speech/service';
+import { findApp } from './tools/apps';
+import { ToolHost } from './tools/host';
+import { Watcher } from './watcher';
 import { quitApp, type WindowManager } from './windows';
 
 const TEXT_LIMIT = 512 * 1024;
@@ -44,17 +49,30 @@ const IMAGE_MIME: Record<string, string> = {
   '.gif': 'image/gif',
 };
 
+/** Channels the widget has no business using. */
+const MAIN_ONLY = /^(secrets|fs|screen|tools|watch|speech):/;
+
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
 
 export function registerIpc(
   windows: WindowManager,
   settings: SettingsStore,
   secrets: SecretStore,
+  speech: SpeechService,
 ): () => void {
   const isTrusted = (id: number): boolean =>
     id === windows.main?.webContents.id || id === windows.widget?.webContents.id;
   const isMain = (id: number): boolean => id === windows.main?.webContents.id;
   const isWidget = (id: number): boolean => id === windows.widget?.webContents.id;
+
+  const tools = new ToolHost({
+    settings: () => settings.get(),
+    findApp,
+    openPath: (path) => shell.openPath(path),
+    trash: (path) => shell.trashItem(path),
+    screenshot: () => screenshotForModel(),
+  });
+  const watcher = new Watcher(() => settings.get());
 
   const handlers: {
     [C in InvokeChannel]: (
@@ -71,28 +89,11 @@ export function registerIpc(
     'screen:capture': async () => {
       if (!settings.get().permissions.screen) return fail('Screen access is off.');
       try {
-        const primary = screen.getPrimaryDisplay();
-        const scale = Math.min(1, 1600 / primary.size.width);
-        const sources = await desktopCapturer.getSources({
-          types: ['screen'],
-          thumbnailSize: {
-            width: Math.round(primary.size.width * scale),
-            height: Math.round(primary.size.height * scale),
-          },
-        });
-        const source = sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
-        if (!source || source.thumbnail.isEmpty()) {
-          return fail('No screen could be captured. Check the OS screen recording permission.');
-        }
-        const size = source.thumbnail.getSize();
+        const { image, name } = await capturePrimary(1600);
+        const { width, height } = image.getSize();
         return {
           ok: true,
-          value: {
-            dataUrl: source.thumbnail.toDataURL(),
-            width: size.width,
-            height: size.height,
-            sourceName: source.name,
-          },
+          value: { dataUrl: image.toDataURL(), width, height, sourceName: name },
         };
       } catch (error) {
         return fail(`Screen capture failed: ${(error as Error).message}`);
@@ -117,6 +118,13 @@ export function registerIpc(
         },
       };
     },
+    'tools:prepare': (name, input) => tools.prepare(name, input),
+    'tools:execute': (id, approved) => tools.execute(id, approved),
+    'watch:sample': () => watcher.sample(),
+    'speech:start': () =>
+      settings.get().wakeWord ? speech.start() : fail('The wake word is turned off.'),
+    'speech:stop': () => speech.stop(),
+    'speech:transcribe': (samples) => speech.transcribe(samples),
     'window:showMain': () => windows.showMain(),
     'widget:setVisible': (visible) => {
       settings.update({ widgetEnabled: Boolean(visible) });
@@ -125,7 +133,9 @@ export function registerIpc(
 
   for (const channel of Object.keys(handlers) as InvokeChannel[]) {
     ipcMain.handle(channel, (event, ...args: unknown[]) => {
-      if (!isTrusted(event.sender.id)) throw new Error('Untrusted sender');
+      const { id } = event.sender;
+      if (!isTrusted(id) || (MAIN_ONLY.test(channel) && !isMain(id)))
+        throw new Error('Untrusted sender');
       const fn = handlers[channel] as (...a: unknown[]) => unknown;
       return fn(...args);
     });
@@ -146,6 +156,7 @@ export function registerIpc(
   on('mic:state', (payload, id) => {
     if (isMain(id)) windows.micMuted = Boolean(payload?.muted);
   });
+  on('speech:audio', (samples, id) => isMain(id) && speech.audio(samples));
   on(
     'widget:dragBy',
     (p, id) => isWidget(id) && windows.dragWidgetBy(Number(p?.dx), Number(p?.dy)),
@@ -178,6 +189,7 @@ export function registerIpc(
       'face:sample',
       'eye:state',
       'mic:state',
+      'speech:audio',
       'widget:dragBy',
       'widget:dragEnd',
       'widget:click',

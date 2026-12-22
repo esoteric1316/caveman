@@ -8,13 +8,18 @@ files:
   - package.json
 asarUnpack:
   - out/renderer/mediapipe/**
+  - node_modules/sherpa-onnx/**
+extraResources:
+  - from: resources/speech
+    to: speech
+    filter: ['**/*', '!**/.tmp-*']
 mac:
   target: [dmg, zip]
   category: public.app-category.productivity
   hardenedRuntime: true
   extendInfo:
-    NSCameraUsageDescription: DOCTOR uses the camera locally to follow your face. No frames leave this computer.
-    NSMicrophoneUsageDescription: DOCTOR uses the microphone when you talk to it.
+    NSCameraUsageDescription: DOCTOR uses the camera to follow your face on this computer. A single frame goes to your AI provider only in proactive mode or when you ask.
+    NSMicrophoneUsageDescription: DOCTOR uses the microphone when you talk to it, and to listen on this computer for its wake word if you turn that on.
 win:
   target: [nsis]
 nsis:

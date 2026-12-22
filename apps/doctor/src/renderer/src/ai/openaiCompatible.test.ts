@@ -64,7 +64,7 @@ const signal = new AbortController().signal;
 
 describe('DeepSeek provider', () => {
   it('is registered automatically with its defaults', () => {
-    expect(PROVIDERS.map((p) => p.id)).toEqual(['mock', 'deepseek']);
+    expect(PROVIDERS.map((p) => p.id)).toEqual(['gemini', 'deepseek', 'mock']);
     expect(deepseek).toMatchObject({
       needsApiKey: true,
       defaultBaseUrl: 'https://api.deepseek.com',

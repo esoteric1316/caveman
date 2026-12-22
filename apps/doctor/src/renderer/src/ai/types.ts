@@ -1,3 +1,4 @@
+import type { ToolSpec } from '@shared/agentTools';
 import type { Emotion, ProviderSettings, SecureRequest } from '@shared/types';
 
 /**
@@ -37,8 +38,22 @@ export type StreamEvent =
   | { type: 'emotion'; emotion: Emotion; intensity: number }
   | { type: 'done'; text: string; emotion: Emotion; intensity: number };
 
+/** What a tool gave back to the model. Failures are text too, so the model can react. */
+export interface ToolReply {
+  text: string;
+  /** JPEG or PNG data URL. */
+  image?: string;
+}
+
+/** Tools offered to the model for one turn. run() goes through the permission layer. */
+export interface AgentToolset {
+  specs: readonly ToolSpec[];
+  run(name: string, input: unknown): Promise<ToolReply>;
+}
+
 export interface SendOptions {
   signal: AbortSignal;
+  tools?: AgentToolset;
 }
 
 export interface WordTiming {
@@ -61,7 +76,7 @@ export interface Voice {
   name: string;
 }
 
-/** A message the provider sends on its own (future autonomous mode). */
+/** A message DOCTOR starts on its own (proactive mode). */
 export interface PushMessage {
   text: string;
   emotion: Emotion;
@@ -103,6 +118,8 @@ export interface ProviderContext {
    * process and never reaches the renderer. Only the configured base URL origin is allowed.
    */
   fetch(request: SecureRequest, signal?: AbortSignal): Promise<SecureResponse>;
+  /** Tells the user about something the provider did on its own, e.g. switched models. */
+  notice?(message: string): void;
 }
 
 export interface ProviderDescriptor {
@@ -127,6 +144,8 @@ export class ProviderError extends Error {
   constructor(
     message: string,
     readonly kind: ProviderErrorKind = 'unknown',
+    /** HTTP status, when the provider answered. */
+    readonly status?: number,
   ) {
     super(message);
     this.name = 'ProviderError';

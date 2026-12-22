@@ -45,11 +45,23 @@ export interface ProviderSettings {
   model: string;
 }
 
+/** Proactive mode: a free local watcher decides when to ask the model whether to speak. */
+export interface AutonomySettings {
+  /** Master switch. Off by default. */
+  enabled: boolean;
+  /** 0 = silent, 1 = chatty: how often DOCTOR may speak unprompted. */
+  talkativeness: number;
+  /** Compare tiny screenshots locally to notice big screen changes (needs screen access). */
+  watchScreen: boolean;
+  /** Notice voices and sounds with the microphone (levels only, on this device). */
+  watchSound: boolean;
+}
+
 export interface Settings {
   provider: ProviderSettings;
   /**
    * False until the user picks a provider in Settings. Until then DOCTOR picks one
-   * at startup: DeepSeek when its key is available, otherwise the offline mock.
+   * at startup: Gemini or DeepSeek when a key is available, otherwise the offline mock.
    */
   providerChosen: boolean;
   voice: string;
@@ -60,6 +72,11 @@ export interface Settings {
   showWebcamPreview: boolean;
   widgetEnabled: boolean;
   launchOnStartup: boolean;
+  autonomy: AutonomySettings;
+  /** Master switch for the tools DOCTOR's model may call. Off by default. */
+  computerControl: boolean;
+  /** Listen (on this device) for "Doctor" or "Harley". Off by default. */
+  wakeWord: boolean;
   permissions: PersistedPermissions;
 }
 
@@ -89,6 +106,10 @@ export interface SharedEyeState {
   /** Increments on every spoken word; drives small lid motions with the rhythm of the text. */
   wordToken: number;
   blinkToken: number;
+  /** Increments when the wake word is heard: the eye snaps wide open. */
+  alertToken: number;
+  /** True just before and during an unprompted line: the eye looks straight at the user. */
+  attending: boolean;
   vhsIntensity: number;
   reducedMotion: boolean;
   /** True when the camera is tracking a face and face samples should be preferred over the cursor. */
@@ -161,6 +182,39 @@ export interface KeyStatus {
   fromEnv: boolean;
   /** The environment variable the key is read from, e.g. DEEPSEEK_API_KEY. */
   envVar: string;
+}
+
+/** One look by the local watcher. Nothing here leaves the machine. */
+export interface WatchSample {
+  /** Share of the screen that changed since the previous sample, or null when not watching it. */
+  screenChange: number | null;
+  /** Seconds since the last keyboard or mouse input anywhere on the system. */
+  idleSec: number;
+}
+
+/** What the main process found out about a tool call before anything runs. */
+export interface PreparedTool {
+  /** Single-use ticket: tools:execute runs exactly what was prepared under it. */
+  id: string;
+  /** True when the action changes something (or touches secrets) and needs the user's yes. */
+  needsConfirm: boolean;
+  title: string;
+  /** Exact description of the action, shown in the dialog. */
+  summary: string;
+  /** What it touches: a path, an app, a command. Shown in the activity log. */
+  target: string;
+}
+
+export interface ToolOutput {
+  text: string;
+  /** JPEG data URL for tools that return a picture. */
+  image?: string;
+}
+
+export interface SpeechStatus {
+  wakeWord: boolean;
+  transcription: boolean;
+  detail: string;
 }
 
 export type WidgetMenuAction = 'open' | 'toggle-mute' | 'hide' | 'quit';

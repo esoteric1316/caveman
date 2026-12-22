@@ -48,6 +48,7 @@
     "@mediapipe/tasks-vision": "^1.5.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "sherpa-onnx": "^2.0.4",
     "zustand": "^5.1.0"
   }
 }

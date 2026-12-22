@@ -1,14 +1,12 @@
-import type { Emotion } from '@shared/types';
-import { inferEmotion } from './emotion';
-import { EmotionTagParser, readSSE, type TagPiece } from './helpers';
+import type { ToolSpec } from '@shared/agentTools';
+import { ModelResolver, converse, errorFor, type Round } from './converse';
+import { readSSE, toJsonSchema } from './helpers';
 import { estimateWordTimings, timingsDuration } from './text';
 import {
   ProviderError,
-  isAbortError,
   type AIProvider,
   type ChatMessage,
   type ProviderContext,
-  type SecureResponse,
   type StreamEvent,
 } from './types';
 
@@ -21,21 +19,80 @@ export interface OpenAICompatibleOptions {
   /** Shown in error messages, e.g. "DeepSeek". */
   label: string;
   /** The system message sent first with every request. */
-  systemPrompt: () => string;
+  systemPrompt: (options: { tools: boolean }) => string;
   /** Path of the chat endpoint relative to the base URL. Default "/chat/completions". */
   chatPath?: string;
   temperature?: number;
   maxTokens?: number;
   /** How many recent messages are sent. Default 40. */
   maxHistory?: number;
-  /** Milliseconds to wait for the response to start. Default 45 s. */
-  connectTimeoutMs?: number;
+  /** Milliseconds without any data before giving up. */
+  idleTimeoutMs?: number;
+  /** Chooses a replacement from the provider's model list when the configured one is retired. */
+  pickModel?: (ids: string[]) => string | null;
   extraHeaders?: Record<string, string>;
 }
 
+interface ApiToolCall {
+  id: string;
+  type: 'function';
+  function: { name: string; arguments: string };
+}
+
 interface ApiMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  tool_calls?: ApiToolCall[];
+  tool_call_id?: string;
+  /** Thinking models want their reasoning back while a tool loop is running. */
+  reasoning_content?: string;
+}
+
+interface StreamChunk {
+  error?: { message?: string };
+  choices?: Array<{
+    finish_reason?: string | null;
+    delta?: {
+      content?: string | null;
+      reasoning_content?: string | null;
+      tool_calls?: Array<{
+        index?: number;
+        id?: string;
+        function?: { name?: string; arguments?: string };
+      }>;
+    };
+  }>;
+}
+
+const toApiTool = (spec: ToolSpec): unknown => ({
+  type: 'function',
+  function: {
+    name: spec.name,
+    description: spec.description,
+    parameters: toJsonSchema(spec),
+  },
+});
+
+/** The model's arguments, or the raw text when they are not JSON (validation then refuses them). */
+function parseArguments(text: string): unknown {
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return text;
+  }
+}
+
+function emptyReply(label: string, finish: string): ProviderError {
+  const why =
+    finish === 'length'
+      ? ' It ran out of output tokens.'
+      : finish === 'content_filter'
+        ? ' Its content filter blocked the answer.'
+        : finish
+          ? ` (finish reason: ${finish})`
+          : '';
+  return new ProviderError(`${label} sent an empty reply.${why}`, 'server');
 }
 
 /** Converts DOCTOR's history into chat messages; files are inlined as text. */
@@ -60,35 +117,6 @@ export function toApiMessages(
   return out;
 }
 
-async function errorFor(res: SecureResponse, label: string): Promise<ProviderError> {
-  let detail = '';
-  try {
-    const body = (await res.json()) as { error?: { message?: string } | string; message?: string };
-    detail =
-      (typeof body.error === 'string' ? body.error : body.error?.message) ?? body.message ?? '';
-  } catch {
-    /* no JSON body */
-  }
-  const suffix = detail ? `: ${detail}` : '.';
-  switch (res.status) {
-    case 401:
-    case 403:
-      return new ProviderError(`${label} rejected the API key (${res.status})${suffix}`, 'auth');
-    case 402:
-      return new ProviderError(`${label} says the account has no balance left${suffix}`, 'auth');
-    case 429:
-      return new ProviderError(`${label} is rate limiting requests. Try again soon.`, 'rate_limit');
-    default:
-      return new ProviderError(
-        `${label} answered ${res.status}${suffix}`,
-        res.status >= 500 ? 'server' : 'unknown',
-      );
-  }
-}
-
-/** Emits an inferred emotion once enough untagged text has arrived to judge it. */
-const JUDGE_AFTER = /[.!?…]\s|\n/;
-
 export function createOpenAICompatibleProvider(
   ctx: ProviderContext,
   options: OpenAICompatibleOptions,
@@ -100,119 +128,129 @@ export function createOpenAICompatibleProvider(
     return `${base}${options.chatPath ?? '/chat/completions'}`;
   };
 
+  const headers = (): Record<string, string> => ({
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer {{API_KEY}}',
+    ...options.extraHeaders,
+  });
+  const models = new ModelResolver(
+    label,
+    () => ctx.settings.model,
+    async (signal) => {
+      const base = ctx.settings.baseUrl.replace(/\/+$/, '');
+      const res = await ctx.fetch(
+        { url: `${base}/models`, method: 'GET', headers: headers() },
+        signal,
+      );
+      if (!res.ok) return null;
+      const list = (await res.json<{ data?: Array<{ id?: string }> }>()).data ?? [];
+      return options.pickModel?.(list.map((m) => m.id ?? '').filter(Boolean)) ?? null;
+    },
+    ctx.notice,
+  );
+
   return {
     id: options.id,
     requiresNetwork: true,
     capabilities: { transcribe: false, vision: false },
 
-    async *sendMessage(history, { signal }): AsyncIterable<StreamEvent> {
+    async *sendMessage(history, { signal, tools }): AsyncIterable<StreamEvent> {
       const url = endpoint();
-      const model = ctx.settings.model.trim();
-      if (!model) throw new ProviderError(`Set the ${label} model in Settings.`, 'config');
+      const messages = toApiMessages(
+        history,
+        options.systemPrompt({ tools: Boolean(tools) }),
+        options.maxHistory,
+      );
 
-      // Abort when the caller does, or when the API does not start answering in time.
-      const local = new AbortController();
-      const onAbort = (): void => local.abort();
-      signal.addEventListener('abort', onAbort, { once: true });
-      let timedOut = false;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        local.abort();
-      }, options.connectTimeoutMs ?? 45_000);
-
-      try {
-        let res: SecureResponse;
-        try {
-          res = await ctx.fetch(
+      const round: Round = async function* ({ signal: local, alive, tools: offered }) {
+        const res = await models.run(local, async (model) => {
+          const response = await ctx.fetch(
             {
               url,
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Accept: 'text/event-stream',
-                Authorization: 'Bearer {{API_KEY}}',
-                ...options.extraHeaders,
-              },
+              headers: { ...headers(), Accept: 'text/event-stream' },
               body: JSON.stringify({
                 model,
                 stream: true,
                 temperature: options.temperature ?? 0.9,
                 ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-                messages: toApiMessages(history, options.systemPrompt(), options.maxHistory),
+                messages,
+                ...(offered ? { tools: offered.specs.map(toApiTool) } : {}),
               }),
             },
-            local.signal,
+            local,
           );
-        } catch (error) {
-          if (timedOut) throw new ProviderError(`${label} did not answer in time.`, 'network');
-          throw error;
-        }
-        clearTimeout(timer);
-        if (!res.ok) throw await errorFor(res, label);
+          if (!response.ok) throw await errorFor(response, label);
+          return response;
+        });
 
-        const parser = new EmotionTagParser();
-        let text = '';
-        let emotion: Emotion | null = null;
-        let intensity = 0.5;
-        let tagged = false;
-        let judged = false;
-
-        const handle = function* (pieces: TagPiece[]): Generator<StreamEvent> {
-          for (const piece of pieces) {
-            if (piece.type === 'emotion') {
-              tagged = true;
-              emotion = piece.emotion;
-              intensity = piece.intensity;
-              yield { type: 'emotion', emotion, intensity };
-              continue;
-            }
-            const delta = text ? piece.text : piece.text.trimStart();
-            if (!delta) continue;
-            text += delta;
-            yield { type: 'text', delta };
-            if (!tagged && !judged && (JUDGE_AFTER.test(text) || text.length > 140)) {
-              judged = true;
-              ({ emotion, intensity } = inferEmotion(text));
-              yield { type: 'emotion', emotion, intensity };
-            }
-          }
-        };
-
+        let content = '';
+        let reasoning = '';
+        let finish = '';
+        const calls: ApiToolCall[] = [];
         for await (const data of readSSE(res.body)) {
-          let json: {
-            error?: { message?: string };
-            choices?: Array<{ delta?: { content?: string | null } }>;
-          };
+          alive();
+          let json: StreamChunk;
           try {
-            json = JSON.parse(data) as typeof json;
+            json = JSON.parse(data) as StreamChunk;
           } catch {
             continue;
           }
-          if (json.error) {
+          if (json.error)
             throw new ProviderError(`${label}: ${json.error.message ?? 'stream error'}`, 'server');
+          const choice = json.choices?.[0];
+          if (choice?.finish_reason) finish = choice.finish_reason;
+          const delta = choice?.delta;
+          if (delta?.reasoning_content) reasoning += delta.reasoning_content;
+          for (const part of delta?.tool_calls ?? []) {
+            const call = (calls[part.index ?? 0] ??= {
+              id: '',
+              type: 'function',
+              function: { name: '', arguments: '' },
+            });
+            if (part.id) call.id = part.id;
+            call.function.name += part.function?.name ?? '';
+            call.function.arguments += part.function?.arguments ?? '';
           }
-          const delta = json.choices?.[0]?.delta?.content;
-          if (delta) yield* handle(parser.push(delta));
+          if (delta?.content) {
+            content += delta.content;
+            yield delta.content;
+          }
         }
-        yield* handle(parser.flush());
+        const wanted = calls.filter(Boolean);
+        if (!content.trim() && wanted.length === 0) throw emptyReply(label, finish);
+        wanted.forEach((c, i) => (c.id ||= `call_${messages.length}_${i}`));
+        if (wanted.length)
+          messages.push({
+            role: 'assistant',
+            content,
+            tool_calls: wanted,
+            ...(reasoning ? { reasoning_content: reasoning } : {}),
+          });
+        return wanted.map((c) => ({
+          id: c.id,
+          name: c.function.name,
+          input: parseArguments(c.function.arguments),
+        }));
+      };
 
-        if (!text.trim()) throw new ProviderError(`${label} sent an empty reply.`, 'server');
-        if (!tagged) ({ emotion, intensity } = inferEmotion(text));
-        yield {
-          type: 'done',
-          text: text.trimEnd(),
-          emotion: emotion ?? 'calm',
-          intensity,
-        };
-      } catch (error) {
-        if (isAbortError(error) && timedOut) {
-          throw new ProviderError(`${label} stopped answering.`, 'network');
-        }
-        throw error;
-      } finally {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-      }
+      yield* converse({
+        label,
+        signal,
+        tools,
+        round,
+        idleTimeoutMs: options.idleTimeoutMs,
+        addResults: (results) => {
+          for (const { call, reply } of results)
+            messages.push({
+              role: 'tool',
+              tool_call_id: call.id,
+              content: reply.image
+                ? `${reply.text}\n[An image was captured, but you cannot see images with this model. Say so.]`
+                : reply.text,
+            });
+        },
+      });
     },
 
     async transcribe() {

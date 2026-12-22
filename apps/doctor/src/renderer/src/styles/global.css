@@ -194,10 +194,12 @@ textarea {
   position: absolute;
   z-index: 20;
   left: 50%;
-  white-space: nowrap;
+  width: max-content;
   max-width: 340px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.5;
   padding: 5px 8px;
   font-family: var(--mono);
   font-size: 10px;
@@ -603,6 +605,9 @@ textarea {
 
 .confirm-body {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 46vh;
+  overflow-y: auto;
   font-size: 17px;
   line-height: 1.4;
   color: var(--text);

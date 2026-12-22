@@ -23,6 +23,13 @@ export const provider: ProviderDescriptor = {
       label: preset.name,
       systemPrompt: buildSystemPrompt,
       temperature: 1.0,
-      maxTokens: 1200,
+      maxTokens: 4096,
+      pickModel: (ids) =>
+        [...ids]
+          .sort()
+          .reverse()
+          .find((id) => /flash/i.test(id)) ??
+        ids.find((id) => /chat/i.test(id)) ??
+        null,
     }),
 };

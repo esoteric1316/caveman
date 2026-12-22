@@ -73,7 +73,7 @@ export function StatusBar(): React.JSX.Element {
               type="button"
               className={`status-item is-${d.status}${isTracking ? ' is-tracking' : ''}`}
               onClick={() => void controller.togglePermission(key)}
-              aria-label={`${tip}. Click to turn ${d.status === 'on' ? 'off' : 'on'}.`}
+              aria-label={`${tip.replace(/\.$/, '')}. Click to ${d.status === 'on' ? 'turn off' : d.status === 'error' ? 'try again' : 'turn on'}.`}
               aria-pressed={d.status === 'on'}
               data-tip={tip}
             >

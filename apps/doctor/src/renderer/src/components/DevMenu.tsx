@@ -251,6 +251,13 @@ export function DevMenu(): React.JSX.Element | null {
         >
           word twitch
         </button>
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => useApp.setState((s) => ({ alertToken: s.alertToken + 1 }))}
+        >
+          wake word alert
+        </button>
         <button type="button" className="text-button" onClick={() => controller.simulatePush()}>
           incoming message
         </button>

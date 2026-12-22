@@ -1,6 +1,7 @@
 import type { SecureRequest } from '@shared/types';
 
-const MAX_BODY = 8 * 1024 * 1024;
+/** Room for a few images as base64; Gemini itself stops at 20 MB. */
+const MAX_BODY = 18 * 1024 * 1024;
 
 /** Validates a request against the configured provider. Exported for tests. */
 export function checkSecureRequest(

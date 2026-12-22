@@ -16,6 +16,9 @@ export function isTrustedUrl(url: string): boolean {
 /** Session-wide hardening: only our own pages may use the camera and microphone. */
 export function hardenSession(): void {
   const ses = session.defaultSession;
+  // Otherwise Chromium downloads a spelling dictionary from Google at startup.
+  ses.setSpellCheckerEnabled(false);
+  ses.setSpellCheckerLanguages([]);
 
   ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
     const trusted = isTrustedUrl(details.requestingUrl || webContents.getURL());

@@ -1,3 +1,4 @@
+import type { ToolSpec } from '@shared/agentTools';
 import { EMOTIONS, type Emotion } from '@shared/types';
 
 /**
@@ -154,3 +155,15 @@ export const EMOTION_INSTRUCTION =
   `${EMOTIONS.join(', ')} and INTENSITY is between 0 and 1. When your mood clearly shifts ` +
   `later in a reply, put a new tag right before that sentence. Tags are never shown to the ` +
   `user, so never mention them.`;
+
+/** The plain JSON schema of a tool's arguments, as function-calling APIs expect it. */
+export const toJsonSchema = (spec: ToolSpec): Record<string, unknown> => ({
+  type: 'object',
+  properties: Object.fromEntries(
+    Object.entries(spec.parameters.properties).map(([key, p]) => [
+      key,
+      { type: p.type, description: p.description, ...(p.enum ? { enum: [...p.enum] } : {}) },
+    ]),
+  ),
+  required: [...spec.parameters.required],
+});

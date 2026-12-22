@@ -28,18 +28,17 @@ export const LOOK = {
   cyan: [0.32, 0.86, 0.92],
   glitchBlock: [0.16, 0.2, 0.62],
 
-  /** Geometry in eye units (half width = 1). */
-  upperLidHeight: 0.44,
-  lowerLidHeight: 0.3,
-  /** Lid curve exponent at the inner (left) and outer (right, wider) corner. */
-  innerCornerPow: 1.05,
-  outerCornerPow: 0.72,
-  irisRadius: 0.37,
-  pupilRadius: 0.155,
-  highlightRadius: 0.036,
-  highlight2Radius: 0.017,
-  /** How far the iris may travel (x, y). */
-  gazeRange: [0.4, 0.13],
+  /** Geometry in eye units (half width = 1). Lid heights come from the pose. */
+  /** Lid curve exponent at the inner (left, rounder) and outer (right, pointed) corner. */
+  innerCornerPow: 0.6,
+  outerCornerPow: 0.84,
+  irisRadius: 0.44,
+  pupilRadius: 0.27,
+  highlightRadius: 0.044,
+  highlight2Radius: 0.021,
+  /** How far the iris may travel (x, y), and its resting height. */
+  gazeRange: [0.4, 0.17],
+  irisY: -0.05,
 } as const;
 
 const v3 = (c: readonly number[]): string => `vec3(${c.map((n) => n.toFixed(4)).join(', ')})`;
@@ -63,27 +62,27 @@ const vec3 RIPPLE = ${v3(LOOK.ripple)};
 const vec3 MAGENTA = ${v3(LOOK.magenta)};
 const vec3 CYAN = ${v3(LOOK.cyan)};
 const vec3 GLITCH_BLOCK = ${v3(LOOK.glitchBlock)};
-const float UPPER_H = ${f(LOOK.upperLidHeight)};
-const float LOWER_H = ${f(LOOK.lowerLidHeight)};
 const float INNER_POW = ${f(LOOK.innerCornerPow)};
 const float OUTER_POW = ${f(LOOK.outerCornerPow)};
 const float IRIS_R = ${f(LOOK.irisRadius)};
 const float PUPIL_R = ${f(LOOK.pupilRadius)};
 const float HIGHLIGHT_R = ${f(LOOK.highlightRadius)};
 const float HIGHLIGHT2_R = ${f(LOOK.highlight2Radius)};
+const float IRIS_Y = ${f(LOOK.irisY)};
 const vec2 GAZE_RANGE = vec2(${f(LOOK.gazeRange[0])}, ${f(LOOK.gazeRange[1])});
 `;
 
-/** Lid profile (0 at the corners, 1 in the middle), shared with the Canvas 2D fallback. */
-export function lidShape(x: number, roundness: number, flatness = 1): number {
-  const base = Math.max(0, 1 - x * x);
+/**
+ * Lid profile: 0 at the corners, 1 in the middle, shared with the Canvas 2D
+ * fallback. flat < 1 makes the edge straighter in the middle.
+ */
+export function lidShape(x: number, flat = 1): number {
   const t = Math.min(1, Math.max(0, x + 0.5));
   const p = LOOK.innerCornerPow + (LOOK.outerCornerPow - LOOK.innerCornerPow) * t * t * (3 - 2 * t);
-  return base ** (p * flatness * (1 - 0.3 * roundness));
+  return Math.max(0, 1 - x * x) ** (p * flat);
 }
 
-/** Upper-lid flattening as the lid lowers (1 = none), matching the shader's upperShape. */
-export function upperFlatness(openU: number): number {
-  const t = Math.min(1, Math.max(0, (openU - 0.35) / 0.65));
-  return 0.55 + 0.45 * t * t * (3 - 2 * t);
+/** A lowered upper lid lies flat; one that sinks into the crescent follows the lower lid. */
+export function upperFlatness(up: number): number {
+  return up < 0 ? Math.min(1, 0.5 - up * 2) : Math.min(1, 0.5 + up * 1.2);
 }

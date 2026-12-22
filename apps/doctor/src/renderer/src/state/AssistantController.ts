@@ -1,3 +1,4 @@
+import { afterWakeWord } from '@shared/wakeWords';
 import type { DoctorBridge } from '@shared/ipc';
 import type {
   FaceSample,
@@ -7,7 +8,7 @@ import type {
   Settings,
   SharedEyeState,
 } from '@shared/types';
-import { findProvider } from '../ai/registry';
+import { findProvider, unavailableProvider } from '../ai/registry';
 import { secureFetch } from '../ai/secureFetch';
 import { SentenceBuffer, estimateWordTimings, timingsDuration } from '../ai/text';
 import {
@@ -19,13 +20,23 @@ import {
   type PushMessage,
   type SpeechResult,
 } from '../ai/types';
+import { EARS_RATE, Ears, Endpointer, VoiceActivity, decodeTo16k, encodeWav } from '../audio/Ears';
 import { Recorder } from '../audio/Recorder';
 import { SpeechPlayer } from '../audio/SpeechPlayer';
+import { dataUrlToBlob, grabFrame, shrinkImage } from '../lib/image';
 import { FaceTracker } from '../tracking/FaceTracker';
+import { createAgentToolset } from '../tools/agent';
 import { BUILTIN_TOOLS } from '../tools/builtin';
 import { PERMISSION_LABEL, ToolRunner } from '../tools/ToolRunner';
 import type { ToolResult, ToolSource } from '../tools/types';
 import type { ErrorReason } from './machine';
+import {
+  Observer,
+  ProactiveGate,
+  parseProactiveReply,
+  proactivePrompt,
+  type ProactiveEvent,
+} from './proactive';
 import {
   addMessage,
   declineAllConfirms,
@@ -48,7 +59,11 @@ const PERSISTED: ReadonlySet<PermissionKey> = new Set([
   'ai',
 ]);
 const AUTO_RECOVER_MS = 6000;
-const ATTEND_MS = 700;
+const ATTEND_MS = 900;
+/** How often proactive mode compares thumbnails of the screen. */
+const WATCH_MS = 3000;
+/** Audio kept from just before the wake word was recognized (100 ms blocks). */
+const PREROLL_BLOCKS = 20;
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -63,6 +78,16 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     };
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+function joinBlocks(blocks: readonly Float32Array[]): Float32Array {
+  const out = new Float32Array(blocks.reduce((n, b) => n + b.length, 0));
+  let at = 0;
+  for (const b of blocks) {
+    out.set(b, at);
+    at += b.length;
+  }
+  return out;
 }
 
 /**
@@ -85,6 +110,25 @@ export class AssistantController {
   private visible = { main: true, widget: false };
   private lastShared = '';
   private disposed = false;
+
+  private readonly ears = new Ears(
+    (samples) => this.onEars(samples),
+    (reason) => this.onEarsLost(reason),
+  );
+  private earsMuted = false;
+  private earsError = '';
+  private wakeReady = false;
+  private earsSync: Promise<void> = Promise.resolve();
+  private voice = new VoiceActivity();
+  private endpointer = new Endpointer();
+  private readonly preroll: Float32Array[] = [];
+  private utterance: Float32Array[] = [];
+  private wokeBy = '';
+
+  private observer = new Observer();
+  private readonly gate = new ProactiveGate();
+  private watchTimer: number | null = null;
+  private considering: AbortController | null = null;
 
   constructor(private readonly bridge: DoctorBridge) {
     this.provider = findProvider('mock').create(this.providerContext(useApp.getState().settings));
@@ -126,8 +170,9 @@ export class AssistantController {
       this.bridge.on('settings:changed', (s) => this.applySettings(s)),
       this.bridge.on('app:visibility', (v) => this.applyVisibility(v)),
       this.bridge.on('widget:menu', (action) => {
-        if (action === 'toggle-mute') void this.toggleMic();
+        if (action === 'toggle-mute') void this.toggleMute();
       }),
+      this.bridge.on('speech:wake', ({ word }) => this.onWake(word)),
       useApp.subscribe(() => this.shareEyeState()),
     );
 
@@ -144,6 +189,9 @@ export class AssistantController {
   dispose(): void {
     this.disposed = true;
     this.interrupt();
+    this.ears.stop();
+    if (this.watchTimer !== null) clearInterval(this.watchTimer);
+    void this.bridge.invoke('speech:stop').catch(() => undefined);
     this.recorder.cancel();
     this.speech.dispose();
     this.stopCamera();
@@ -178,6 +226,7 @@ export class AssistantController {
     if (!p.ai) setDevice('ai', 'off', 'AI API off');
     else if (useApp.getState().devices.ai.status === 'off') setDevice('ai', 'on', 'AI ready');
     this.onNetworkChange(navigator.onLine);
+    this.syncSenses();
 
     const key = JSON.stringify(settings.provider);
     if (key !== this.providerKey) this.switchProvider(settings);
@@ -203,6 +252,11 @@ export class AssistantController {
       settings: settings.provider,
       voice: settings.voice,
       fetch: (request, signal) => secureFetch(request, signal),
+      notice: (message) => {
+        console.warn('[doctor]', message);
+        logActivity({ kind: 'info', tool: 'ai.model', source: 'system', detail: message });
+        this.notice(message);
+      },
     };
   }
 
@@ -214,14 +268,32 @@ export class AssistantController {
     const descriptor = findProvider(settings.provider.id);
     try {
       this.provider = descriptor.create(this.providerContext(settings));
-      if (settings.permissions.ai) setDevice('ai', 'on', `${descriptor.name} ready`);
+      if (settings.permissions.ai) setDevice('ai', 'on', this.readyDetail(settings));
       if (descriptor.needsApiKey) void this.checkApiKey(descriptor.id, descriptor.name);
+      if (descriptor.id === 'mock') this.explainMock(settings);
     } catch (error) {
-      this.provider = findProvider('mock').create(this.providerContext(settings));
-      setDevice('ai', 'error', `${descriptor.name} failed to start: ${(error as Error).message}`);
+      // Never fall back to mock replies: every request now reports the real reason.
+      const message = `${descriptor.name} failed to start: ${(error as Error).message}`;
+      console.error('[doctor]', message, error);
+      this.provider = unavailableProvider(descriptor.id, message);
+      setDevice('ai', 'error', message);
     }
     this.providerKey = JSON.stringify(settings.provider);
     this.unsubscribePush = this.provider.onPush?.((m) => this.onPush(m)) ?? null;
+  }
+
+  private readyDetail(settings: Settings): string {
+    const { name, id } = findProvider(settings.provider.id);
+    return id === 'mock' ? 'Mock: canned replies, no real AI' : `${name} ready`;
+  }
+
+  /** Canned replies must never pass for real ones. */
+  private explainMock(settings: Settings): void {
+    this.notice(
+      settings.providerChosen
+        ? 'The mock provider is selected, so DOCTOR answers with canned lines. Choose Gemini or DeepSeek in Settings for real replies.'
+        : 'No API key was found, so DOCTOR answers with canned lines. Put GEMINI_API_KEY or DEEPSEEK_API_KEY in .env and restart, or choose a provider in Settings and paste a key.',
+    );
   }
 
   /** Shows a missing key on the AI status dot before the first message fails. */
@@ -270,7 +342,7 @@ export class AssistantController {
 
   async setPermission(key: PermissionKey, on: boolean): Promise<void> {
     if (key === 'camera') return on ? this.startCamera() : this.stopCamera();
-    if (key === 'microphone') return on ? this.startRecording('toggle') : this.stopRecording(true);
+    if (key === 'microphone') return on ? this.unmute() : this.mute();
     if (!PERSISTED.has(key)) return;
     await this.updateSettings({
       permissions: { ...useApp.getState().settings.permissions, [key]: on },
@@ -284,10 +356,27 @@ export class AssistantController {
   }
 
   async togglePermission(key: PermissionKey): Promise<void> {
-    const status = useApp.getState().devices[key].status;
-    // An errored device is retried (turned on) on click.
-    const on = key === 'camera' || key === 'microphone' ? status !== 'on' : !this.isGranted(key);
-    await this.setPermission(key, on);
+    const { status } = useApp.getState().devices[key];
+    // Clicking a device in error tries it again; it does not switch it off.
+    if (status === 'error' && this.isGranted(key)) return this.retryDevice(key);
+    await this.setPermission(key, status !== 'on');
+  }
+
+  private async retryDevice(key: PermissionKey): Promise<void> {
+    const { settings, machine } = useApp.getState();
+    if (key === 'network') return this.onNetworkChange(navigator.onLine);
+    if (key === 'ai') {
+      if (machine.status === 'error') this.recover();
+      setDevice('ai', 'on', this.readyDetail(settings));
+      const { needsApiKey, id, name } = findProvider(settings.provider.id);
+      if (needsApiKey) await this.checkApiKey(id, name);
+      return;
+    }
+    setDevice(
+      key,
+      'on',
+      `${PERMISSION_LABEL[key]} access on`.replace(/^./, (c) => c.toUpperCase()),
+    );
   }
 
   private onNetworkChange(online: boolean): void {
@@ -311,6 +400,8 @@ export class AssistantController {
     this.turnAbort?.abort();
     this.turnAbort = null;
     this.speech.stop();
+    this.considering?.abort();
+    this.considering = null;
     useApp.setState({ attending: false });
   }
 
@@ -412,7 +503,10 @@ export class AssistantController {
     };
 
     try {
-      for await (const event of this.provider.sendMessage(this.historyForProvider(), { signal })) {
+      for await (const event of this.provider.sendMessage(this.historyForProvider(), {
+        signal,
+        tools: this.agentTools(signal),
+      })) {
         if (signal.aborted || id !== this.turnId) return;
         if (event.type === 'text') {
           appendText(event.delta);
@@ -430,22 +524,48 @@ export class AssistantController {
       await chain;
       if (signal.aborted || id !== this.turnId) return;
       if (useApp.getState().settings.permissions.ai)
-        setDevice('ai', 'on', `${findProvider(this.provider.id).name} ready`);
+        setDevice('ai', 'on', this.readyDetail(useApp.getState().settings));
       dispatch({ type: 'SPEAK_END' });
     } catch (error) {
       if (isAbortError(error) || id !== this.turnId) return;
-      const err =
-        error instanceof ProviderError
-          ? error
-          : new ProviderError((error as Error)?.message || 'Unknown error');
-      // Every provider failure shows on the AI dot; an unreachable network also on its own.
-      setDevice('ai', 'error', err.message);
-      const offline = err.kind === 'network';
-      this.fail(offline ? 'offline' : 'error', err.message, offline ? 'network' : 'ai');
+      this.failProvider(error);
     } finally {
       if (this.turnAbort === abort) this.turnAbort = null;
       if (id === this.turnId) this.drainPush();
     }
+  }
+
+  /** The tools for one turn, or none while computer control is off. */
+  private agentTools(signal: AbortSignal): ReturnType<typeof createAgentToolset> | undefined {
+    if (!useApp.getState().settings.computerControl) return undefined;
+    return createAgentToolset(
+      {
+        bridge: this.bridge,
+        isGranted: (p) => this.isGranted(p),
+        grant: (p) => this.setPermission(p, true),
+        confirm: (request, s) => {
+          // The dialog lives in the main window, so it has to be visible.
+          if (!this.visible.main) void this.bridge.invoke('window:showMain');
+          return requestConfirm(request, s);
+        },
+        log: logActivity,
+      },
+      signal,
+    );
+  }
+
+  /** Shows a provider failure exactly as it happened: AI dot, chat, console and eye. */
+  private failProvider(error: unknown, prefix = ''): void {
+    const err =
+      error instanceof ProviderError
+        ? error
+        : new ProviderError((error as Error)?.message || 'Unknown error');
+    const message = prefix + err.message;
+    console.error(`[doctor] ${this.provider.id} failed (${err.status ?? err.kind}): ${message}`);
+    // Every provider failure shows on the AI dot; an unreachable network also on its own.
+    setDevice('ai', 'error', message);
+    const offline = err.kind === 'network';
+    this.fail(offline ? 'offline' : 'error', message, offline ? 'network' : 'ai');
   }
 
   /** Speaks one sentence; the eye follows its words. Never rejects. */
@@ -523,9 +643,9 @@ export class AssistantController {
     this.turnAbort = abort;
     try {
       dispatch({ type: 'ATTEND' });
+      this.setEmotion(message.emotion, message.intensity);
       useApp.setState((s) => ({ attending: true, blinkToken: s.blinkToken + 1 }));
       await sleep(ATTEND_MS, abort.signal);
-      this.setEmotion(message.emotion, message.intensity);
       addMessage({
         role: 'assistant',
         origin: 'push',
@@ -601,16 +721,54 @@ export class AssistantController {
     else await this.startRecording('toggle');
   }
 
+  /** Stops everything that listens, including the wake word, until unmuted. */
+  private async mute(): Promise<void> {
+    this.earsMuted = true;
+    if (useApp.getState().recording) await this.stopRecording(true);
+    this.syncSenses();
+    this.showMicState();
+  }
+
+  private async unmute(): Promise<void> {
+    this.earsMuted = false;
+    this.earsError = '';
+    if (this.wantsEars()) this.syncSenses();
+    else await this.startRecording('toggle');
+  }
+
+  private toggleMute(): Promise<void> {
+    return this.ears.active || useApp.getState().recording ? this.mute() : this.unmute();
+  }
+
+  /** The microphone dot and the widget menu show whenever the microphone is open. */
+  private showMicState(): void {
+    const { recording, settings } = useApp.getState();
+    const open = recording !== null || this.ears.active;
+    this.bridge.send('mic:state', { muted: !open });
+    if (recording) {
+      const label = { ptt: 'Push-to-talk', toggle: 'Listening', wake: 'Listening' }[recording];
+      setDevice('microphone', 'on', label);
+    } else if (this.earsError) setDevice('microphone', 'error', this.earsError);
+    else if (this.ears.active) {
+      const parts = [
+        ...(settings.wakeWord && this.wakeReady ? ['waiting for "Doctor" or "Harley"'] : []),
+        ...(this.wantsSound() ? ['noticing voices'] : []),
+      ];
+      setDevice('microphone', 'on', `Open on this device: ${parts.join(', ') || 'starting'}`);
+    } else setDevice('microphone', 'off', 'Microphone off');
+  }
+
   async startRecording(mode: 'toggle' | 'ptt'): Promise<void> {
     if (this.recorder.active || useApp.getState().recording) return;
     this.interrupt(); // barge-in: DOCTOR stops talking when you start
     useApp.setState({ recording: mode });
-    setDevice('microphone', 'on', mode === 'ptt' ? 'Push-to-talk' : 'Listening');
+    this.showMicState();
     try {
       await this.recorder.start();
     } catch (error) {
       useApp.setState({ recording: null });
       const message = (error as Error).message;
+      this.showMicState();
       setDevice('microphone', 'error', message);
       this.fail('error', message, null);
       return;
@@ -618,28 +776,33 @@ export class AssistantController {
     if (!useApp.getState().recording) {
       // Released before the device opened.
       this.recorder.cancel();
+      this.showMicState();
       return;
     }
     dispatch({ type: 'LISTEN_START' });
-    this.bridge.send('mic:state', { muted: false });
   }
 
   async stopRecording(send: boolean): Promise<void> {
-    if (!useApp.getState().recording && !this.recorder.active) return;
+    const { recording } = useApp.getState();
+    if (!recording && !this.recorder.active) return;
     useApp.setState({ recording: null });
-    const blob = await this.recorder.stop();
-    if (useApp.getState().devices.microphone.status !== 'error')
-      setDevice('microphone', 'off', 'Microphone off');
-    this.bridge.send('mic:state', { muted: true });
-    if (!send || blob.size === 0) {
-      dispatch({ type: 'LISTEN_END' });
-      return;
+    let samples: Float32Array;
+    try {
+      if (recording === 'wake') samples = joinBlocks(this.utterance);
+      else {
+        const blob = await this.recorder.stop();
+        samples = send && blob.size > 0 ? await decodeTo16k(blob) : new Float32Array();
+      }
+    } catch (error) {
+      console.warn('[doctor] recording could not be decoded', error);
+      samples = new Float32Array();
     }
-    if (this.provider.capabilities?.transcribe === false) {
+    this.utterance = [];
+    this.showMicState();
+    if (useApp.getState().recording) return; // a new recording started meanwhile
+    // Less than 0.2 s is a stray click.
+    if (!send || samples.length < EARS_RATE / 5) {
       dispatch({ type: 'LISTEN_END' });
-      this.notice(
-        `${findProvider(this.provider.id).name} cannot listen yet: speech input needs a provider with transcription. Type your message instead.`,
-      );
       return;
     }
     this.interrupt();
@@ -647,19 +810,14 @@ export class AssistantController {
     const abort = new AbortController();
     this.turnAbort = abort;
     dispatch({ type: 'SUBMIT' });
-    const reach = this.canReachProvider();
-    if (!reach.ok) {
-      this.turnAbort = null;
-      this.fail(reach.reason, reach.message, reach.device);
-      return;
-    }
     let text: string;
     try {
-      text = (await this.provider.transcribe(blob, { signal: abort.signal })).trim();
+      text = (await this.transcribe(samples, abort.signal)).trim();
+      if (recording === 'wake') text = afterWakeWord(this.wokeBy, text);
     } catch (error) {
       if (this.turnAbort === abort) this.turnAbort = null;
       if (isAbortError(error) || id !== this.turnId) return;
-      this.fail('error', `Transcription failed: ${(error as Error).message}`, 'ai');
+      this.failProvider(error, 'Transcription failed: ');
       return;
     }
     if (this.turnAbort === abort) this.turnAbort = null;
@@ -671,6 +829,234 @@ export class AssistantController {
     }
     addMessage({ role: 'user', origin: 'voice', content: text });
     await this.runTurn();
+  }
+
+  /** Speech to text: the provider when it can, otherwise the engine on this device. */
+  private async transcribe(samples: Float32Array, signal: AbortSignal): Promise<string> {
+    const { provider } = this;
+    if (provider.id !== 'mock' && provider.capabilities?.transcribe !== false) {
+      const reach = this.canReachProvider();
+      if (!reach.ok) throw new ProviderError(reach.message, 'network');
+      return provider.transcribe(encodeWav(samples), { signal });
+    }
+    const local = await this.bridge.invoke('speech:transcribe', samples);
+    if (local.ok) return local.value;
+    if (provider.id === 'mock') return provider.transcribe(encodeWav(samples), { signal });
+    throw new ProviderError(local.error, 'config');
+  }
+
+  // ---- Wake word & proactive senses ----------------------------------------
+
+  private wantsSound(): boolean {
+    const { autonomy } = useApp.getState().settings;
+    return autonomy.enabled && autonomy.watchSound && autonomy.talkativeness > 0;
+  }
+
+  private wantsEars(): boolean {
+    return useApp.getState().settings.wakeWord || this.wantsSound();
+  }
+
+  /** Starts or stops the open microphone and the watcher to match the settings. */
+  private syncSenses(): void {
+    const { autonomy } = useApp.getState().settings;
+    const watch = autonomy.enabled && autonomy.talkativeness > 0 && !this.disposed;
+    if (watch && this.watchTimer === null) {
+      this.observer = new Observer();
+      this.watchTimer = window.setInterval(() => void this.watch(), WATCH_MS);
+    } else if (!watch && this.watchTimer !== null) {
+      clearInterval(this.watchTimer);
+      this.watchTimer = null;
+      this.considering?.abort();
+    }
+    // One change at a time: opening a microphone takes a moment.
+    this.earsSync = this.earsSync.then(() => this.syncEars()).catch(() => undefined);
+  }
+
+  private async syncEars(): Promise<void> {
+    const { wakeWord } = useApp.getState().settings;
+    const want = this.wantsEars() && !this.earsMuted && !this.disposed;
+    if (!want || !wakeWord) {
+      if (this.wakeReady) void this.bridge.invoke('speech:stop').catch(() => undefined);
+      this.wakeReady = false;
+    }
+    if (!want) {
+      this.earsError = '';
+      if (this.ears.active) {
+        this.ears.stop();
+        this.showMicState();
+      }
+      return;
+    }
+    const before = this.earsError;
+    if (!this.ears.active && !before) {
+      try {
+        await this.ears.start();
+        this.voice = new VoiceActivity();
+      } catch (error) {
+        this.earsError = (error as Error).message;
+      }
+    }
+    if (wakeWord && !this.wakeReady && this.ears.active) {
+      const started = await this.bridge.invoke('speech:start');
+      if (started.ok) this.wakeReady = true;
+      else {
+        console.error('[doctor] wake word unavailable:', started.error);
+        this.notice(`The wake word is not available: ${started.error}`, true);
+      }
+    }
+    this.showMicState();
+  }
+
+  private onEarsLost(reason: string): void {
+    this.earsError = reason;
+    if (useApp.getState().recording === 'wake') void this.stopRecording(true);
+    this.showMicState();
+  }
+
+  /** 100 ms of microphone audio. Stays on this device unless DOCTOR was called. */
+  private onEars(samples: Float32Array): void {
+    const voice = this.voice.push(samples);
+    const { recording, machine } = useApp.getState();
+    if (recording === 'wake') {
+      this.utterance.push(samples);
+      const verdict = this.endpointer.push(voice);
+      if (verdict === 'check') void this.checkOneBreath();
+      else if (verdict !== 'continue') void this.stopRecording(verdict === 'done');
+      return;
+    }
+    this.preroll.push(samples);
+    if (this.preroll.length > PREROLL_BLOCKS) this.preroll.shift();
+    if (recording) return;
+    if (this.wakeReady) this.bridge.send('speech:audio', samples);
+    if (this.wantsSound() && machine.status === 'idle') {
+      const event = this.observer.sound(voice);
+      if (event) void this.consider(event);
+    }
+  }
+
+  /** "Harley, open Steam" in one breath: the command is over before listening began. */
+  private async checkOneBreath(): Promise<void> {
+    const { utterance } = this;
+    const heard = await this.bridge.invoke('speech:transcribe', joinBlocks(utterance));
+    if (this.utterance !== utterance || useApp.getState().recording !== 'wake') return;
+    if (heard.ok && afterWakeWord(this.wokeBy, heard.value).length > 2)
+      void this.stopRecording(true);
+  }
+
+  /** "Doctor" or "Harley" was heard: snap to attention and listen. */
+  private onWake(word: string): void {
+    if (useApp.getState().recording || !this.ears.active) return;
+    logActivity({ kind: 'info', tool: 'wake word', source: 'system', detail: `Heard "${word}"` });
+    this.interrupt();
+    if (!this.visible.main) void this.bridge.invoke('window:showMain');
+    this.endpointer = new Endpointer();
+    this.utterance = this.preroll.splice(0);
+    this.wokeBy = word;
+    useApp.setState((s) => ({ recording: 'wake', alertToken: s.alertToken + 1 }));
+    dispatch({ type: 'LISTEN_START' });
+    this.showMicState();
+  }
+
+  private async watch(): Promise<void> {
+    try {
+      const sample = await this.bridge.invoke('watch:sample');
+      if (!sample.ok) return;
+      const event = this.observer.watch(sample.value);
+      if (event) await this.consider(event);
+    } catch (error) {
+      console.warn('[doctor] watcher failed', error);
+    }
+  }
+
+  /** Something notable happened: perhaps ask the model whether to say something. */
+  private async consider(event: ProactiveEvent): Promise<void> {
+    const s = useApp.getState();
+    const { autonomy } = s.settings;
+    if (!autonomy.enabled || this.disposed || this.considering || this.turnAbort) return;
+    if (s.machine.status !== 'idle' || s.recording || s.confirms.length > 0) return;
+    if (!this.canReachProvider().ok) return;
+    if (!this.gate.allow(event, autonomy.talkativeness, Date.now())) return;
+    this.gate.spend(Date.now());
+
+    const abort = new AbortController();
+    this.considering = abort;
+    const log = (detail: string): void =>
+      logActivity({ kind: 'info', tool: 'proactive', source: 'system', detail });
+    try {
+      if (this.provider.id === 'mock') {
+        log(`${event.what} The mock provider answers with a canned line.`);
+        this.simulatePush();
+        return;
+      }
+      const image = this.provider.capabilities?.vision ? await this.eventFrame(event) : null;
+      if (abort.signal.aborted) return;
+      log(
+        `${event.what} Asked ${findProvider(this.provider.id).name} whether to speak` +
+          (image ? `, with one small ${event.frame} picture.` : '.'),
+      );
+      const note: ChatMessage = {
+        id: newId(),
+        role: 'user',
+        origin: 'user',
+        content: proactivePrompt(
+          { ...event, frame: image ? event.frame : null },
+          autonomy.talkativeness,
+          new Date(),
+        ),
+        createdAt: Date.now(),
+        attachments: image
+          ? [
+              {
+                id: newId('f'),
+                kind: 'image',
+                name: `${event.frame} frame`,
+                mime: 'image/jpeg',
+                data: image,
+                size: image.length,
+              },
+            ]
+          : undefined,
+      };
+      // Text only, and just enough history to avoid repeating itself.
+      const history = this.historyForProvider()
+        .slice(-8)
+        .map((m) => ({ ...m, attachments: undefined }));
+      for await (const e of this.provider.sendMessage([...history, note], {
+        signal: abort.signal,
+      })) {
+        if (abort.signal.aborted) return;
+        if (e.type !== 'done') continue;
+        const text = parseProactiveReply(e.text);
+        if (!text) return log('DOCTOR chose to stay quiet.');
+        this.onPush({ text, emotion: e.emotion, intensity: e.intensity });
+      }
+    } catch (error) {
+      if (isAbortError(error)) return;
+      const message = (error as Error).message;
+      console.error('[doctor] proactive question failed:', message);
+      log(`Failed: ${message} Trying again in 10 minutes at the earliest.`);
+      setDevice('ai', 'error', message);
+      this.gate.backOff(Date.now());
+    } finally {
+      if (this.considering === abort) this.considering = null;
+    }
+  }
+
+  /** The one small picture that goes with an event, or null. */
+  private async eventFrame(event: ProactiveEvent): Promise<string | null> {
+    try {
+      if (event.frame === 'camera') {
+        const { cameraStream } = useApp.getState();
+        return cameraStream ? await grabFrame(cameraStream, 512) : null;
+      }
+      if (event.frame === 'screen') {
+        const shot = await this.bridge.invoke('screen:capture');
+        return shot.ok ? await shrinkImage(shot.value.dataUrl, 768) : null;
+      }
+    } catch (error) {
+      console.warn('[doctor] no picture for the event', error);
+    }
+    return null;
   }
 
   // ---- Camera & face tracking ---------------------------------------------
@@ -699,7 +1085,7 @@ export class AssistantController {
         kind: 'info',
         tool: 'camera',
         source: 'user',
-        detail: 'Camera turned on (frames stay on this device)',
+        detail: 'Camera turned on (tracking runs on this device)',
       });
     } catch (error) {
       if (this.tracker === tracker) this.tracker = null;
@@ -732,6 +1118,9 @@ export class AssistantController {
   private onFaceSample(sample: FaceSample): void {
     useApp.setState({ face: sample });
     this.bridge.send('face:sample', sample);
+    if (this.watchTimer === null) return;
+    const event = this.observer.face(sample, performance.now());
+    if (event) void this.consider(event);
   }
 
   private onDetection(tracker: FaceTracker, available: boolean, reason?: string): void {
@@ -770,17 +1159,9 @@ export class AssistantController {
       this.notice(`${findProvider(this.provider.id).name} cannot see images.`);
       return;
     }
-    const video = document.createElement('video');
     try {
-      video.muted = true;
-      video.srcObject = new MediaStream([track]);
-      await video.play();
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      canvas.getContext('2d')?.drawImage(video, 0, 0);
-      const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.8));
-      if (!blob) throw new Error('Could not encode the frame');
+      const frame = await grabFrame(stream!, 1024);
+      const blob = dataUrlToBlob(frame);
       const text = await this.provider.analyzeImage(blob, 'Describe what you see.');
       addMessage({
         role: 'assistant',
@@ -790,10 +1171,7 @@ export class AssistantController {
         intensity: 0.5,
       });
     } catch (error) {
-      this.notice(`Frame analysis failed: ${(error as Error).message}`, true);
-    } finally {
-      video.pause();
-      video.srcObject = null;
+      this.failProvider(error, 'Frame analysis failed: ');
     }
   }
 
@@ -868,6 +1246,8 @@ export class AssistantController {
       stressToken: s.stressToken,
       wordToken: s.wordToken,
       blinkToken: s.blinkToken,
+      alertToken: s.alertToken,
+      attending: s.attending,
       vhsIntensity: s.settings.vhsIntensity,
       reducedMotion: reducedMotion(s),
       faceTracking: s.faceTrackingActive,

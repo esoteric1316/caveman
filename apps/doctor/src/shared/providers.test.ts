@@ -12,6 +12,13 @@ describe('startup provider', () => {
     });
   });
 
+  it('prefers Gemini when both keys are present', () => {
+    expect(chooseStartupProvider(none, () => true)).toMatchObject({
+      id: 'gemini',
+      model: 'gemini-2.5-flash',
+    });
+  });
+
   it('falls back to the mock without a key', () => {
     expect(chooseStartupProvider(none, () => false).id).toBe('mock');
   });

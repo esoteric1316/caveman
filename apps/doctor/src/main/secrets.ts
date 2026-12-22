@@ -42,8 +42,9 @@ export class SecretStore {
     };
   }
 
-  hasKey(providerId: string): boolean {
-    return this.status(providerId).hasKey;
+  /** Whether this provider has a key of its own: used to pick the startup provider. */
+  hasOwnKey(providerId: string): boolean {
+    return ID.test(providerId) && Boolean(this.readStored(providerId) || env.ownApiKey(providerId));
   }
 
   setKey(providerId: string, key: string): Result<true> {

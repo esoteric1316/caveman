@@ -73,7 +73,8 @@ export class WindowManager {
       win.on(evt as 'show', () => {
         this.mainShownOnce = true;
         this.widgetDismissed = false;
-        this.syncWidget(false);
+        // A focus event can arrive late, after the window was hidden again.
+        this.syncWidget(evt === 'focus' ? this.mainOutOfSight() : false);
         this.broadcastVisibility();
       });
     }

@@ -16,8 +16,7 @@ const SCENE_UNIFORMS = [
   'u_dpr',
   'u_time',
   'u_gaze',
-  'u_openU',
-  'u_openL',
+  'u_lids',
   'u_pupil',
   'u_tilt',
   'u_shift',
@@ -216,14 +215,13 @@ export class WebGLEyeSurface implements EyeSurface {
     gl.uniform1f(s.u_time, f.time);
     // Shader space is y-up; gaze is y-down.
     gl.uniform2f(s.u_gaze, f.gazeX, -f.gazeY);
-    gl.uniform1f(s.u_openU, f.openU);
-    gl.uniform1f(s.u_openL, f.openL);
+    gl.uniform2f(s.u_lids, f.up, f.lo);
     gl.uniform1f(s.u_pupil, f.pupil);
     gl.uniform1f(s.u_tilt, f.tilt);
     gl.uniform2f(s.u_shift, f.shiftX, f.shiftY);
     gl.uniform1f(s.u_seed, f.seed);
     gl.uniform1f(s.u_ripple, f.ripple);
-    gl.uniform2f(s.u_crescent, f.crescent, f.cut);
+    gl.uniform1f(s.u_crescent, f.crescent);
     gl.uniform1f(s.u_opaque, opaque);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -275,7 +273,8 @@ export class WebGLEyeSurface implements EyeSurface {
       if (this.scene) gl.deleteProgram(this.scene.program);
       if (this.post) gl.deleteProgram(this.post.program);
     }
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    // Frees the drawing buffer now rather than at the next garbage collection.
+    this.canvas.width = this.canvas.height = 1;
   }
 }
 
@@ -319,19 +318,9 @@ export class Canvas2DEyeSurface implements EyeSurface {
     ctx.translate(f.cx + f.shiftX * W, f.cy - f.shiftY * W);
     ctx.rotate(-f.tilt);
     ctx.scale(W, W);
-    const shape = (x: number): number => lidShape(x, f.ripple);
-    const flat = upperFlatness(f.openU);
-    const closed = (x: number): number => -0.07 * shape(x);
-    const low = (x: number): number =>
-      closed(x) + (-LOOK.lowerLidHeight * shape(x) - closed(x)) * f.openL;
-    const up = (x: number): number => {
-      const open =
-        closed(x) +
-        (LOOK.upperLidHeight * (1 + 0.15 * f.ripple) * lidShape(x, f.ripple, flat) - closed(x)) *
-          f.openU;
-      // Crescent: the upper edge sinks onto the lower lid's arc.
-      return open + (low(x) * f.cut - open) * f.crescent;
-    };
+    const flat = upperFlatness(f.up);
+    const low = (x: number): number => -f.lo * lidShape(x);
+    const up = (x: number): number => f.up * lidShape(x, flat);
     const path = new Path2D();
     const steps = 48;
     for (let i = 0; i <= steps; i++) {
@@ -347,18 +336,14 @@ export class Canvas2DEyeSurface implements EyeSurface {
 
     // Vibration arcs when wide open.
     if (f.ripple > 0.01) {
-      ctx.strokeStyle = rgb(LOOK.ripple, 0.45 * f.ripple);
-      ctx.lineWidth = 0.012;
-      const ryUp = 0.16 + Math.max(up(0), 0.05);
-      const ryLo = 0.14 + Math.max(-low(0), 0.05);
+      ctx.strokeStyle = rgb(LOOK.ripple, 0.5);
+      ctx.lineWidth = 0.008;
       for (let k = 0; k < 4; k++) {
-        const e = 1.08 + 0.1 * k;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, e / 0.93, e * ryUp, 0, Math.PI * 1.2, Math.PI * 1.8);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.ellipse(0, 0, e / 0.93, e * ryLo, 0, Math.PI * 0.2, Math.PI * 0.8);
-        ctx.stroke();
+        for (const mid of [0.25, 0.75, 1.25, 1.75]) {
+          ctx.beginPath();
+          ctx.arc(0, 0.08, 1 + 0.115 * k, Math.PI * (mid - 0.1), Math.PI * (mid + 0.1));
+          ctx.stroke();
+        }
       }
     }
 
@@ -367,9 +352,8 @@ export class Canvas2DEyeSurface implements EyeSurface {
     ctx.fillStyle = rgb(LOOK.sclera);
     ctx.fillRect(-1, -1, 2, 2);
     const ix = f.gazeX * LOOK.gazeRange[0];
-    const lowMid = -(low(0) * (1 + f.cut)) / 2 + 0.02;
-    const iy = f.gazeY * LOOK.gazeRange[1] + (lowMid - f.gazeY * LOOK.gazeRange[1]) * f.crescent;
-    ctx.globalAlpha = 1 - 0.86 * f.crescent;
+    const iy = f.gazeY * LOOK.gazeRange[1] - LOOK.irisY;
+    ctx.globalAlpha = 1 - 0.6 * f.crescent;
     ctx.fillStyle = rgb(LOOK.irisRim);
     ctx.beginPath();
     ctx.arc(ix, iy, LOOK.irisRadius, 0, Math.PI * 2);
@@ -379,24 +363,25 @@ export class Canvas2DEyeSurface implements EyeSurface {
     ctx.arc(ix, iy, LOOK.irisRadius - 0.02, 0, Math.PI * 2);
     ctx.fill();
     ctx.globalAlpha = 1;
-    const pr = LOOK.pupilRadius * f.pupil * (1 - 0.72 * f.crescent);
+    const pr = LOOK.pupilRadius * f.pupil * (1 - 0.5 * f.crescent);
     ctx.fillStyle = rgb(LOOK.pupil);
     ctx.beginPath();
     ctx.arc(ix, iy, pr, 0, Math.PI * 2);
     ctx.fill();
     // Upper-lid shadow.
-    const shadow = ctx.createLinearGradient(0, -up(0), 0, -up(0) + 0.25);
+    const shadow = ctx.createLinearGradient(0, -up(0), 0, -up(0) + 0.14);
     shadow.addColorStop(0, rgb(LOOK.lidShadow, 0.7));
     shadow.addColorStop(1, rgb(LOOK.lidShadow, 0));
     ctx.fillStyle = shadow;
     ctx.fillRect(-1, -1, 2, 2);
     ctx.globalAlpha = 1 - f.crescent;
-    const hx = ix + pr * 0.5 + 0.04;
-    const hy = iy - pr * 0.55 - 0.05;
+    const hx = ix + 0.085;
+    const hy = iy - 0.09;
     ctx.fillStyle = rgb(LOOK.highlight);
     ctx.beginPath();
     ctx.arc(hx, hy, LOOK.highlightRadius, 0, Math.PI * 2);
-    ctx.arc(hx + 0.06, hy + 0.055, LOOK.highlight2Radius, 0, Math.PI * 2);
+    ctx.moveTo(hx + 0.085 + LOOK.highlight2Radius, hy + 0.07);
+    ctx.arc(hx + 0.085, hy + 0.07, LOOK.highlight2Radius, 0, Math.PI * 2);
     ctx.fill();
     ctx.globalAlpha = 1;
     ctx.restore();

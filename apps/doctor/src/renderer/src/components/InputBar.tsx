@@ -82,7 +82,8 @@ export function InputBar(): React.JSX.Element {
     if (pttActive.current) {
       pttActive.current = false;
       void controller.stopRecording(true);
-    } else if (useApp.getState().recording === 'toggle') {
+    } else if (useApp.getState().recording) {
+      // Started by an earlier click or by the wake word.
       void controller.stopRecording(true);
     }
   };

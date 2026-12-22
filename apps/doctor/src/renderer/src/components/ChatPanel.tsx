@@ -30,26 +30,28 @@ function Conversation(): React.JSX.Element {
     return <p className="empty mono">No messages yet. Type below or hold the mic.</p>;
   }
   return (
-    <ol className="messages">
-      {messages.map((m) => (
-        <li
-          key={m.id}
-          className={`msg role-${m.role} origin-${m.origin}${m.error ? ' is-error' : ''}`}
-        >
-          <div className="msg-meta mono">
-            <span className="msg-who">{metaLabel(m)}</span>
-            <span className="msg-time">{time(m.createdAt)}</span>
-          </div>
-          {m.content && <div className="msg-body">{m.content}</div>}
-          {m.attachments?.map((a) => (
-            <div key={a.id} className="msg-attachment mono">
-              ◦ {a.name}
+    <>
+      <ol className="messages">
+        {messages.map((m) => (
+          <li
+            key={m.id}
+            className={`msg role-${m.role} origin-${m.origin}${m.error ? ' is-error' : ''}`}
+          >
+            <div className="msg-meta mono">
+              <span className="msg-who">{metaLabel(m)}</span>
+              <span className="msg-time">{time(m.createdAt)}</span>
             </div>
-          ))}
-        </li>
-      ))}
+            {m.content && <div className="msg-body">{m.content}</div>}
+            {m.attachments?.map((a) => (
+              <div key={a.id} className="msg-attachment mono">
+                ◦ {a.name}
+              </div>
+            ))}
+          </li>
+        ))}
+      </ol>
       <div ref={endRef} />
-    </ol>
+    </>
   );
 }
 

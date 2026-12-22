@@ -7,6 +7,7 @@ import { SecretStore } from './secrets';
 import { registerSecureFetch } from './secureFetch';
 import { hardenSession } from './security';
 import { SettingsStore, WindowStateStore } from './settingsStore';
+import { SpeechService } from './speech/service';
 import { applyLoginItem, createTray } from './tray';
 import { WindowManager } from './windows';
 
@@ -33,11 +34,18 @@ if (!app.requestSingleInstanceLock()) {
       serveRenderer(join(import.meta.dirname, '../renderer'));
 
       const secrets = new SecretStore();
-      const settings = new SettingsStore((id) => secrets.hasKey(id));
+      const settings = new SettingsStore((id) => secrets.hasOwnKey(id));
       const wm = new WindowManager(new WindowStateStore());
       windows = wm;
 
-      cleanups.push(registerIpc(wm, settings, secrets));
+      const speech = new SpeechService(
+        app.isPackaged
+          ? join(process.resourcesPath, 'speech')
+          : join(import.meta.dirname, '../../resources/speech'),
+        (word) => wm.send('main', 'speech:wake', { word }),
+      );
+      cleanups.push(() => speech.dispose());
+      cleanups.push(registerIpc(wm, settings, secrets, speech));
       cleanups.push(registerSecureFetch(settings, secrets, (id) => id === wm.main?.webContents.id));
 
       wm.createMain();

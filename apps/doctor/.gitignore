@@ -3,4 +3,5 @@ out/
 release/
 .env
 src/renderer/public/mediapipe/
+resources/speech/
 *.log

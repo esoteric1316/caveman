@@ -65,6 +65,12 @@ function createBrowserBridge(): DoctorBridge {
         uptimeMin: 0,
       },
     }),
+    'tools:prepare': () => unavailable,
+    'tools:execute': () => unavailable,
+    'watch:sample': () => unavailable,
+    'speech:start': () => unavailable,
+    'speech:stop': () => undefined,
+    'speech:transcribe': () => unavailable,
     'window:showMain': () => undefined,
     'widget:setVisible': () => undefined,
   };

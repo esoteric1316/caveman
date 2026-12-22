@@ -66,6 +66,8 @@ export interface EyeFrame {
   glitchH: number;
   glitchShift: number;
   glitchAmount: number;
+  /** Vertical playback jitter in CSS px: the picture hops a pixel or two now and then. */
+  jitterY: number;
   time: number;
 }
 
@@ -175,6 +177,9 @@ export class EyeAnimator {
   private glitchH = 0;
   private glitchShift = 0;
   private seed = 0;
+  private tapeJitter = 0;
+  private tapeJitterEnd = -1;
+  private nextTapeJitterAt = 0.8;
   private nextSeedAt = 0;
 
   constructor(private readonly random: () => number = Math.random) {
@@ -392,9 +397,21 @@ export class EyeAnimator {
         }
       }
     }
-    if (t >= this.nextSeedAt) {
+    // Vertical jitter: the frame hops 1-2 px for a few frames, then settles.
+    if (reduced) {
+      this.tapeJitter = 0;
+    } else if (this.tapeJitterEnd >= 0 && t >= this.tapeJitterEnd) {
+      this.tapeJitterEnd = -1;
+      this.tapeJitter = 0;
+      this.nextTapeJitterAt = t + this.rand(0.6, 3.2) / (0.5 + vhs);
+    } else if (this.tapeJitterEnd < 0 && t >= this.nextTapeJitterAt) {
+      this.tapeJitterEnd = t + this.rand(0.04, 0.16);
+      this.tapeJitter = (this.random() < 0.5 ? -1 : 1) * this.rand(0.8, 2.2) * vhs;
+    }
+    // Grain is regenerated every frame (twice a second with reduced motion).
+    if (!reduced || t >= this.nextSeedAt) {
       this.seed = this.random();
-      this.nextSeedAt = t + (reduced ? 0.5 : 1 / 24);
+      this.nextSeedAt = t + 0.5;
     }
     const flicker = reduced ? 0 : (this.random() - 0.5) * 0.045 * (vhs + this.noise);
 
@@ -434,6 +451,7 @@ export class EyeAnimator {
     f.glitchH = this.glitchH;
     f.glitchShift = this.glitchShift;
     f.glitchAmount = glitchAmount;
+    f.jitterY = this.tapeJitter;
     f.time = t;
     return f;
   }
@@ -506,6 +524,7 @@ export class EyeAnimator {
       glitchH: 0,
       glitchShift: 0,
       glitchAmount: 0,
+      jitterY: 0,
       time: 0,
     };
   }

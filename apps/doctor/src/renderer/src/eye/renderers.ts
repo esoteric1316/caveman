@@ -1,6 +1,6 @@
 import type { EyeFrame } from './animator';
 import { LOOK, lidShape, upperFlatness } from './look';
-import { FRAGMENT_SHADER, VERTEX_SHADER } from './shader';
+import { POST_SHADER, SCENE_SHADER, VERTEX_SHADER } from './shader';
 
 export interface EyeSurface {
   /** CSS size of the canvas and the device pixel ratio to render at. */
@@ -9,7 +9,7 @@ export interface EyeSurface {
   dispose(): void;
 }
 
-const UNIFORMS = [
+const SCENE_UNIFORMS = [
   'u_res',
   'u_center',
   'u_halfW',
@@ -21,24 +21,57 @@ const UNIFORMS = [
   'u_pupil',
   'u_tilt',
   'u_shift',
+  'u_seed',
+  'u_ripple',
+  'u_crescent',
+  'u_opaque',
+] as const;
+
+const POST_UNIFORMS = [
+  'u_scene',
+  'u_res',
+  'u_center',
+  'u_halfW',
+  'u_dpr',
+  'u_time',
   'u_vhs',
   'u_noise',
   'u_flicker',
   'u_seed',
-  'u_ripple',
   'u_crescent',
+  'u_jitterY',
   'u_glitch',
   'u_opaque',
 ] as const;
 
-type UniformName = (typeof UNIFORMS)[number];
+type Uniforms<T extends readonly string[]> = Record<T[number], WebGLUniformLocation | null>;
 
-/** WebGL renderer for the eye shader. Throws from the constructor if WebGL is unusable. */
+/**
+ * The scene is drawn at this fraction of the canvas resolution and stretched
+ * back with linear filtering: tape never resolved a crisp edge.
+ */
+export const SCENE_SCALE = 0.62;
+
+interface Pass<T extends readonly string[]> {
+  program: WebGLProgram;
+  loc: Uniforms<T>;
+  aPos: number;
+}
+
+/**
+ * WebGL renderer: pass 1 draws the eye into a reduced-resolution texture,
+ * pass 2 plays it back as worn VHS (smear, fringing, bloom, grain, jitter).
+ * Throws from the constructor if WebGL is unusable.
+ */
 export class WebGLEyeSurface implements EyeSurface {
   private gl: WebGLRenderingContext;
-  private program: WebGLProgram | null = null;
+  private scene: Pass<typeof SCENE_UNIFORMS> | null = null;
+  private post: Pass<typeof POST_UNIFORMS> | null = null;
   private buffer: WebGLBuffer | null = null;
-  private loc = {} as Record<UniformName, WebGLUniformLocation | null>;
+  private texture: WebGLTexture | null = null;
+  private fbo: WebGLFramebuffer | null = null;
+  private sceneW = 1;
+  private sceneH = 1;
   private width = 1;
   private height = 1;
   private dpr = 1;
@@ -75,8 +108,26 @@ export class WebGLEyeSurface implements EyeSurface {
 
   private init(): void {
     const gl = this.gl;
+    this.scene = this.link(SCENE_SHADER, SCENE_UNIFORMS);
+    this.post = this.link(POST_SHADER, POST_UNIFORMS);
+    this.buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    this.texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.fbo = gl.createFramebuffer();
+    this.sceneW = 0;
+    this.sceneH = 0;
+  }
+
+  private link<T extends readonly string[]>(fragment: string, names: T): Pass<T> {
+    const gl = this.gl;
     const vs = this.compile(gl.VERTEX_SHADER, VERTEX_SHADER);
-    const fs = this.compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER);
+    const fs = this.compile(gl.FRAGMENT_SHADER, fragment);
     const program = gl.createProgram();
     if (!program) throw new Error('Could not create WebGL program');
     gl.attachShader(program, vs);
@@ -89,15 +140,9 @@ export class WebGLEyeSurface implements EyeSurface {
       gl.deleteProgram(program);
       throw new Error(`Eye shader failed to link: ${info ?? ''}`);
     }
-    this.program = program;
-    gl.useProgram(program);
-    this.buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const aPos = gl.getAttribLocation(program, 'a_pos');
-    gl.enableVertexAttribArray(aPos);
-    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
-    for (const name of UNIFORMS) this.loc[name] = gl.getUniformLocation(program, name);
+    const loc = {} as Uniforms<T>;
+    for (const name of names) loc[name as T[number]] = gl.getUniformLocation(program, name);
+    return { program, loc, aPos: gl.getAttribLocation(program, 'a_pos') };
   }
 
   private compile(type: number, source: string): WebGLShader {
@@ -124,41 +169,94 @@ export class WebGLEyeSurface implements EyeSurface {
       this.canvas.width = w;
       this.canvas.height = h;
     }
-    if (!this.lost) this.gl.viewport(0, 0, w, h);
+    if (!this.lost) this.allocScene(w, h);
+  }
+
+  private allocScene(w: number, h: number): void {
+    const sw = Math.max(1, Math.round(w * SCENE_SCALE));
+    const sh = Math.max(1, Math.round(h * SCENE_SCALE));
+    if (sw === this.sceneW && sh === this.sceneH) return;
+    const gl = this.gl;
+    this.sceneW = sw;
+    this.sceneH = sh;
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, sw, sh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texture, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  private use(pass: Pass<readonly string[]>): void {
+    const gl = this.gl;
+    gl.useProgram(pass.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.enableVertexAttribArray(pass.aPos);
+    gl.vertexAttribPointer(pass.aPos, 2, gl.FLOAT, false, 0, 0);
   }
 
   draw(f: EyeFrame): void {
-    if (this.lost || !this.program) return;
+    if (this.lost || !this.scene || !this.post) return;
     const gl = this.gl;
-    const d = this.dpr;
+    const W = this.canvas.width;
     const H = this.canvas.height;
-    const u = this.loc;
-    gl.uniform2f(u.u_res, this.canvas.width, H);
-    gl.uniform2f(u.u_center, f.cx * d, H - f.cy * d);
-    gl.uniform1f(u.u_halfW, Math.max(1, f.halfWidth * d));
-    gl.uniform1f(u.u_dpr, d);
-    gl.uniform1f(u.u_time, f.time);
+    this.allocScene(W, H);
+    const opaque = this.transparent ? 0 : 1;
+
+    // Pass 1: the eye, at reduced resolution, into the texture.
+    const k = this.sceneH / H;
+    const ds = this.dpr * k;
+    const s = this.scene.loc;
+    this.use(this.scene);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    gl.viewport(0, 0, this.sceneW, this.sceneH);
+    gl.uniform2f(s.u_res, this.sceneW, this.sceneH);
+    gl.uniform2f(s.u_center, f.cx * ds, this.sceneH - f.cy * ds);
+    gl.uniform1f(s.u_halfW, Math.max(1, f.halfWidth * ds));
+    gl.uniform1f(s.u_dpr, ds);
+    gl.uniform1f(s.u_time, f.time);
     // Shader space is y-up; gaze is y-down.
-    gl.uniform2f(u.u_gaze, f.gazeX, -f.gazeY);
-    gl.uniform1f(u.u_openU, f.openU);
-    gl.uniform1f(u.u_openL, f.openL);
-    gl.uniform1f(u.u_pupil, f.pupil);
-    gl.uniform1f(u.u_tilt, f.tilt);
-    gl.uniform2f(u.u_shift, f.shiftX, f.shiftY);
-    gl.uniform1f(u.u_vhs, f.vhs);
-    gl.uniform1f(u.u_noise, f.noise);
-    gl.uniform1f(u.u_flicker, f.flicker);
-    gl.uniform1f(u.u_seed, f.seed);
-    gl.uniform1f(u.u_ripple, f.ripple);
-    gl.uniform2f(u.u_crescent, f.crescent, f.cut);
+    gl.uniform2f(s.u_gaze, f.gazeX, -f.gazeY);
+    gl.uniform1f(s.u_openU, f.openU);
+    gl.uniform1f(s.u_openL, f.openL);
+    gl.uniform1f(s.u_pupil, f.pupil);
+    gl.uniform1f(s.u_tilt, f.tilt);
+    gl.uniform2f(s.u_shift, f.shiftX, f.shiftY);
+    gl.uniform1f(s.u_seed, f.seed);
+    gl.uniform1f(s.u_ripple, f.ripple);
+    gl.uniform2f(s.u_crescent, f.crescent, f.cut);
+    gl.uniform1f(s.u_opaque, opaque);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // Pass 2: tape playback to the screen.
+    const d = this.dpr;
+    const p = this.post.loc;
+    this.use(this.post);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texture);
+    gl.uniform1i(p.u_scene, 0);
+    gl.uniform2f(p.u_res, W, H);
+    gl.uniform2f(p.u_center, f.cx * d, H - f.cy * d);
+    gl.uniform1f(p.u_halfW, Math.max(1, f.halfWidth * d));
+    gl.uniform1f(p.u_dpr, d);
+    gl.uniform1f(p.u_time, f.time);
+    gl.uniform1f(p.u_vhs, f.vhs);
+    gl.uniform1f(p.u_noise, f.noise);
+    gl.uniform1f(p.u_flicker, f.flicker);
+    gl.uniform1f(p.u_seed, f.seed);
+    gl.uniform1f(p.u_crescent, f.crescent);
+    gl.uniform1f(p.u_jitterY, f.jitterY * d);
     gl.uniform4f(
-      u.u_glitch,
+      p.u_glitch,
       H - f.glitchY * d,
       Math.max(1, f.glitchH * d),
       f.glitchShift * d,
       f.glitchAmount,
     );
-    gl.uniform1f(u.u_opaque, this.transparent ? 0 : 1);
+    gl.uniform1f(p.u_opaque, opaque);
     if (this.transparent) {
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -172,7 +270,10 @@ export class WebGLEyeSurface implements EyeSurface {
     const gl = this.gl;
     if (!this.lost) {
       if (this.buffer) gl.deleteBuffer(this.buffer);
-      if (this.program) gl.deleteProgram(this.program);
+      if (this.texture) gl.deleteTexture(this.texture);
+      if (this.fbo) gl.deleteFramebuffer(this.fbo);
+      if (this.scene) gl.deleteProgram(this.scene.program);
+      if (this.post) gl.deleteProgram(this.post.program);
     }
     gl.getExtension('WEBGL_lose_context')?.loseContext();
   }

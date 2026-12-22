@@ -326,4 +326,24 @@ describe('animator', () => {
     expect(vhsStrength(0)).toBeGreaterThan(0.3);
     expect(vhsStrength(1)).toBe(1);
   });
+
+  it('hops the picture vertically now and then, never with reduced motion', () => {
+    const tape = new EyeAnimator(seeded(23));
+    const calm = new EyeAnimator(seeded(23));
+    const hops = new Set<number>();
+    const seeds = new Set<number>();
+    tape.update(0, inputs({ reducedMotion: false }));
+    calm.update(0, inputs());
+    for (let i = 0; i < 60 * 12; i++) {
+      const f = tape.update(1 / 60, inputs({ reducedMotion: false }));
+      hops.add(Math.sign(f.jitterY));
+      if (i < 10) seeds.add(f.seed);
+      expect(Math.abs(f.jitterY)).toBeLessThanOrEqual(2.2);
+      expect(calm.update(1 / 60, inputs()).jitterY).toBe(0);
+    }
+    expect(hops.has(0)).toBe(true);
+    expect(hops.size).toBeGreaterThan(1);
+    // Grain is regenerated every frame.
+    expect(seeds.size).toBe(10);
+  });
 });

@@ -14,10 +14,10 @@ export const LOOK = {
   scleraShade: [0.42, 0.44, 0.6],
   lidShadow: [0.16, 0.15, 0.3],
   /** Dark indigo / charcoal iris with a faint purple tint. */
-  iris: [0.085, 0.086, 0.15],
-  irisLight: [0.16, 0.155, 0.28],
+  iris: [0.07, 0.068, 0.14],
+  irisLight: [0.2, 0.18, 0.36],
   /** Thin violet / magenta rim at the iris edge. */
-  irisRim: [0.5, 0.24, 0.58],
+  irisRim: [0.56, 0.2, 0.46],
   pupil: [0.008, 0.008, 0.016],
   lidLine: [0.03, 0.03, 0.07],
   highlight: [0.97, 0.98, 1.0],
@@ -36,7 +36,7 @@ export const LOOK = {
   outerCornerPow: 0.72,
   irisRadius: 0.37,
   pupilRadius: 0.155,
-  highlightRadius: 0.042,
+  highlightRadius: 0.036,
   highlight2Radius: 0.017,
   /** How far the iris may travel (x, y). */
   gazeRange: [0.4, 0.13],

@@ -84,17 +84,27 @@ call controller methods and never call the provider.
 
 ### The eye
 
-The eye is one WebGL fragment shader (`eye/shader.ts`), matched to the reference frames. It draws:
+The eye is drawn in two WebGL passes (`eye/shader.ts`), matched to the reference frames. The first
+pass draws the scene into a texture at about 60% of the canvas resolution:
 
-- a grainy almond eye on a dark navy background with blue-violet grain and specks
-- a bluish sclera, darker at the corners and under the upper lid's shadow
-- an indigo iris with a thin violet rim, a black pupil and two highlights
-- a thin dark lid outline and a faint crease
+- a dark navy background with heavy blue-violet mottling and faint drifting specks
+- a blotchy, grainy bluish sclera, darker at the corners and under the upper lid
+- an indigo iris with radial fibers, a darker outer ring and a faint violet-red rim
+- a black pupil with one sharp highlight and a tiny second one
+- a soft dark lid outline and a faint crease
 
-An always-on VHS pass adds scanlines, a cyan/magenta chromatic split, sliding magenta/cyan tracking
-lines, glitch slices that shift part of the picture sideways for a few frames, bloom and flicker. The
-VHS slider in Settings scales it from a floor; it never turns off. Without WebGL, a Canvas 2D renderer
-draws the same eye with no VHS pass.
+The second pass plays that texture back like worn VHS, every frame:
+
+- smear along each line, line wobble and an occasional 1–2 px vertical hop
+- red/cyan channel offsets that fringe edges and highlights by a few pixels
+- bloom on bright areas, strongest on the glowing crescent
+- dense film grain, regenerated each frame and strongest on the sclera
+- chroma noise and rare dropouts
+- thin, broken magenta/cyan tracking lines now and then
+- glitch slices, faint scanlines and a vignette
+
+The VHS slider in Settings scales the tape effects from a floor; they never turn off. Without
+WebGL, a Canvas 2D renderer draws the same eye with no VHS pass.
 
 The eye has six poses (`EYE_POSES` in `eye/expression.ts`), set only with the lids and the pupil:
 

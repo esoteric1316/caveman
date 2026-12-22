@@ -1,7 +1,7 @@
 import type { AssistantState } from '@shared/types';
 
 /**
- * The central state machine. Every visual (eye, subtitles, status) derives from
+ * The central state machine. Every visual (eye, chat, status bar) derives from
  * its state; only the AssistantController dispatches events into it.
  */
 export type ErrorReason = 'error' | 'offline';

@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { app } from 'electron';
 import { DEFAULT_SETTINGS, mergeSettings, sanitizeSettings } from '@shared/defaults';
+import { chooseStartupProvider } from '@shared/providers';
 import type { Settings } from '@shared/types';
 import { env } from './env';
 import { readJson, writeJson } from './jsonFile';
@@ -12,13 +13,19 @@ export class SettingsStore {
   private readonly path = join(app.getPath('userData'), 'settings.json');
   private readonly listeners = new Set<Listener>();
 
-  constructor() {
+  /** @param hasKey whether an API key (stored or from the environment) exists for a provider. */
+  constructor(hasKey: (providerId: string) => boolean) {
     const stored = readJson(this.path);
-    const base: Settings = {
-      ...DEFAULT_SETTINGS,
-      provider: { id: env.defaultProvider, baseUrl: env.baseUrl, model: env.model },
-    };
-    this.settings = stored === undefined ? base : sanitizeSettings(stored, base);
+    const loaded = stored === undefined ? DEFAULT_SETTINGS : sanitizeSettings(stored);
+    this.settings = loaded.providerChosen
+      ? loaded
+      : {
+          ...loaded,
+          provider: chooseStartupProvider(
+            { id: env.defaultProvider, baseUrl: env.baseUrl, model: env.model },
+            hasKey,
+          ),
+        };
   }
 
   get(): Settings {

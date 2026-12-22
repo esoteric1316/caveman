@@ -1,19 +1,23 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { app, safeStorage } from 'electron';
-import type { Result } from '@shared/types';
+import { apiKeyEnvVar } from '@shared/providers';
+import type { KeyStatus, Result } from '@shared/types';
 import { env } from './env';
 
+const ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
 /**
- * API key storage. The key is encrypted with the OS keychain through Electron
- * safeStorage and never written in plain text. When no secure backend exists
- * (for example Linux without a keyring, where Electron would fall back to a
- * hardcoded-key "basic_text" store) the key is refused instead of saved.
- * The decrypted key never leaves the main process.
+ * API keys, one per provider. Keys are encrypted with the OS keychain through
+ * Electron safeStorage and never written in plain text. When no secure backend
+ * exists (for example Linux without a keyring, where Electron would fall back to
+ * a hardcoded-key "basic_text" store) a key is refused instead of saved. Keys
+ * from the environment (DEEPSEEK_API_KEY etc., read from .env in development)
+ * are used when nothing is stored. Decrypted keys never leave the main process.
  */
 export class SecretStore {
-  private readonly path = join(app.getPath('userData'), 'secrets.bin');
-  private cache: string | null | undefined;
+  private readonly path = join(app.getPath('userData'), 'secrets.json');
+  private cache: Record<string, string> | null = null;
 
   encryptionAvailable(): boolean {
     if (!safeStorage.isEncryptionAvailable()) return false;
@@ -27,58 +31,93 @@ export class SecretStore {
     return true;
   }
 
-  status(): { encryptionAvailable: boolean; hasKey: boolean; fromEnv: boolean } {
-    const stored = this.readStored();
+  status(providerId: string): KeyStatus {
+    const stored = ID.test(providerId) ? this.readStored(providerId) : null;
+    const fromEnv = ID.test(providerId) ? env.apiKey(providerId) : '';
     return {
       encryptionAvailable: this.encryptionAvailable(),
-      hasKey: Boolean(stored || env.apiKey),
-      fromEnv: !stored && Boolean(env.apiKey),
+      hasKey: Boolean(stored || fromEnv),
+      fromEnv: !stored && Boolean(fromEnv),
+      envVar: apiKeyEnvVar(providerId),
     };
   }
 
-  setKey(key: string): Result<true> {
+  hasKey(providerId: string): boolean {
+    return this.status(providerId).hasKey;
+  }
+
+  setKey(providerId: string, key: string): Result<true> {
+    if (!ID.test(providerId)) return { ok: false, error: 'Unknown provider.' };
     const trimmed = key.trim();
     if (!trimmed) return { ok: false, error: 'The key is empty.' };
     if (trimmed.length > 4096) return { ok: false, error: 'The key is too long.' };
     if (!this.encryptionAvailable()) {
       return {
         ok: false,
-        error: 'Secure storage is not available on this system, so the key was not saved.',
+        error: `Secure storage is not available on this system, so the key was not saved. Put ${apiKeyEnvVar(providerId)} in .env instead.`,
       };
     }
     try {
-      writeFileSync(this.path, safeStorage.encryptString(trimmed));
-      this.cache = trimmed;
+      const file = this.readFile();
+      file[providerId] = safeStorage.encryptString(trimmed).toString('base64');
+      writeFileSync(this.path, JSON.stringify(file), { mode: 0o600 });
+      this.decrypted()[providerId] = trimmed;
       return { ok: true, value: true };
     } catch (error) {
       return { ok: false, error: `Could not save the key: ${(error as Error).message}` };
     }
   }
 
-  clearKey(): Result<true> {
+  clearKey(providerId: string): Result<true> {
+    if (!ID.test(providerId)) return { ok: false, error: 'Unknown provider.' };
     try {
-      rmSync(this.path, { force: true });
-      this.cache = null;
+      const file = this.readFile();
+      delete file[providerId];
+      if (Object.keys(file).length === 0) rmSync(this.path, { force: true });
+      else writeFileSync(this.path, JSON.stringify(file), { mode: 0o600 });
+      delete this.decrypted()[providerId];
       return { ok: true, value: true };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
   }
 
-  /** The key for outgoing requests: stored key first, then the development env var. */
-  getKey(): string {
-    return this.readStored() ?? env.apiKey;
+  /** The key for outgoing requests: stored key first, then the environment. */
+  getKey(providerId: string): string {
+    if (!ID.test(providerId)) return '';
+    return this.readStored(providerId) ?? env.apiKey(providerId);
   }
 
-  private readStored(): string | null {
-    if (this.cache !== undefined) return this.cache;
-    this.cache = null;
-    if (!existsSync(this.path) || !this.encryptionAvailable()) return null;
+  private readFile(): Record<string, string> {
+    if (!existsSync(this.path)) return {};
     try {
-      this.cache = safeStorage.decryptString(readFileSync(this.path));
-    } catch (error) {
-      console.error('[doctor] stored key could not be decrypted', error);
+      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object') return {};
+      return Object.fromEntries(
+        Object.entries(parsed).filter(
+          (e): e is [string, string] => ID.test(e[0]) && typeof e[1] === 'string',
+        ),
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  private decrypted(): Record<string, string> {
+    if (this.cache) return this.cache;
+    this.cache = {};
+    if (!this.encryptionAvailable()) return this.cache;
+    for (const [id, data] of Object.entries(this.readFile())) {
+      try {
+        this.cache[id] = safeStorage.decryptString(Buffer.from(data, 'base64'));
+      } catch (error) {
+        console.error(`[doctor] stored key for ${id} could not be decrypted`, error);
+      }
     }
     return this.cache;
+  }
+
+  private readStored(providerId: string): string | null {
+    return this.decrypted()[providerId] ?? null;
   }
 }

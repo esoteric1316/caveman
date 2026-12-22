@@ -18,7 +18,7 @@ export function createTray(windows: WindowManager, settings: SettingsStore): () 
       Menu.buildFromTemplate([
         { label: 'Open DOCTOR', click: () => windows.showMain() },
         {
-          label: 'Show widget',
+          label: 'Watch from the corner when hidden',
           type: 'checkbox',
           checked: s.widgetEnabled,
           click: (item) => settings.update({ widgetEnabled: item.checked }),

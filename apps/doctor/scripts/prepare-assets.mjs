@@ -1,6 +1,7 @@
 // Copies the MediaPipe wasm runtime and downloads the face detector model into
 // src/renderer/public/mediapipe so face tracking runs fully offline.
 // Failure is not fatal: without the model, DOCTOR falls back to mouse tracking.
+// Also creates .env from .env.example when there is none, for the API key.
 import { copyFile, mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,17 @@ async function exists(path) {
     return (await stat(path)).size > 0;
   } catch {
     return false;
+  }
+}
+
+// .env holds the API key and is gitignored; start one from the example.
+const envPath = join(root, '.env');
+if (!(await exists(envPath))) {
+  try {
+    await copyFile(join(root, '.env.example'), envPath);
+    console.info('[assets] created .env from .env.example: put your DEEPSEEK_API_KEY in it');
+  } catch (error) {
+    console.warn('[assets] could not create .env:', error.message);
   }
 }
 

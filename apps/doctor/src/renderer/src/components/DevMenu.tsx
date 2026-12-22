@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { ASSISTANT_STATES, EMOTIONS } from '@shared/types';
+import { EYE_POSE_NAMES } from '../eye/expression';
 import { useController } from '../lib/ControllerContext';
 import { useApp, type DevOverrides } from '../state/store';
 import { CloseIcon } from './Icons';
@@ -150,13 +151,41 @@ export function DevMenu(): React.JSX.Element | null {
             </button>
           ))}
         </div>
+        <div className="mono dev-sub">eye pose</div>
+        <div className="dev-chips">
+          <button
+            type="button"
+            className={`chip mono${dev.pose === null ? ' is-active' : ''}`}
+            onClick={() => setDev({ pose: null })}
+          >
+            auto
+          </button>
+          {EYE_POSE_NAMES.map((pose) => (
+            <button
+              key={pose}
+              type="button"
+              className={`chip mono${dev.pose === pose ? ' is-active' : ''}`}
+              onClick={() => setDev({ pose, open: null })}
+            >
+              {pose}
+            </button>
+          ))}
+        </div>
+        <div className="mono dev-sub">emotion (shown while speaking)</div>
         <div className="dev-chips">
           {EMOTIONS.map((em) => (
             <button
               key={em}
               type="button"
               className={`chip mono${dev.emotion === em ? ' is-active' : ''}`}
-              onClick={() => setDev({ emotion: em })}
+              onClick={() =>
+                // An emotion only shows while speaking, so picking one makes the eye speak.
+                setDev({
+                  emotion: em,
+                  pose: null,
+                  state: dev.state === null || dev.state === 'idle' ? 'speaking' : dev.state,
+                })
+              }
             >
               {em}
             </button>
@@ -200,9 +229,9 @@ export function DevMenu(): React.JSX.Element | null {
         <button
           type="button"
           className="text-button"
-          onClick={() => setDev({ open: null, pupil: null, gaze: null })}
+          onClick={() => setDev({ open: null, pupil: null, gaze: null, pose: null })}
         >
-          reset lids, pupil, gaze
+          reset pose, lids, pupil, gaze
         </button>
       </fieldset>
       <div className="dev-actions">
@@ -212,6 +241,15 @@ export function DevMenu(): React.JSX.Element | null {
           onClick={() => useApp.setState((s) => ({ blinkToken: s.blinkToken + 1 }))}
         >
           blink
+        </button>
+        <button
+          type="button"
+          className="text-button"
+          onClick={() =>
+            useApp.setState((s) => ({ wordToken: s.wordToken + 1, stressToken: s.stressToken + 1 }))
+          }
+        >
+          word twitch
         </button>
         <button type="button" className="text-button" onClick={() => controller.simulatePush()}>
           incoming message

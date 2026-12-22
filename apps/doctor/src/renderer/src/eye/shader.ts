@@ -13,6 +13,8 @@ void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
  *    soft upper-lid shadow on a grainy bluish sclera with slight bloom
  *  - dark indigo iris with a thin violet rim, black pupil, two highlights
  *  - faint concentric vibration arcs that fade in as the eye opens wide
+ *  - the crescent: the upper edge curls down toward the lower lid, leaving a
+ *    glowing blue-white sliver with the pupil sitting low in it
  *  - VHS: cyan/magenta chromatic aberration, thin magenta/cyan tracking lines,
  *    horizontal glitch slices, flicker
  */
@@ -34,6 +36,7 @@ uniform float u_noise;
 uniform float u_flicker;
 uniform float u_seed;
 uniform float u_ripple;
+uniform vec2 u_crescent; // x: amount 0..1, y: cut (upper edge as a fraction of the lower lid depth)
 uniform vec4 u_glitch;   // x: band center y (GL px), y: half height (px), z: shift (px), w: amount 0..1
 uniform float u_opaque;
 ${lookDefines()}
@@ -78,8 +81,12 @@ float upperShape(float x) {
 float upperOpenY(float x) { return UPPER_H * (1.0 + 0.15 * u_ripple) * upperShape(x); }
 float lowerOpenY(float x) { return -LOWER_H * lidShape(x); }
 float closedY(float x) { return -0.07 * lidShape(x); }
-float upperY(float x) { return mix(closedY(x), upperOpenY(x), u_openU); }
 float lowerY(float x) { return mix(closedY(x), lowerOpenY(x), u_openL); }
+float upperY(float x) {
+  float u = mix(closedY(x), upperOpenY(x), u_openU);
+  // Crescent: the upper edge sinks below the middle and follows the lower lid's arc.
+  return mix(u, lowerY(x) * u_crescent.y, u_crescent.x);
+}
 
 // Signed distances to the upper and lower lid edges; positive inside the eye.
 vec2 lidDist(vec2 p) {
@@ -96,7 +103,11 @@ vec2 toEye(vec2 frag) {
   return mat2(c, -s, s, c) * p;
 }
 
-vec2 irisCenter() { return u_gaze * GAZE_RANGE; }
+// In the crescent the pupil sits low, inside the glowing sliver.
+vec2 irisCenter() {
+  float low = mix(lowerY(0.0), lowerY(0.0) * u_crescent.y, 0.5);
+  return vec2(u_gaze.x * GAZE_RANGE.x, mix(u_gaze.y * GAZE_RANGE.y, low + 0.02, u_crescent.x));
+}
 
 // ---- Background --------------------------------------------------------------
 
@@ -165,6 +176,8 @@ vec4 eyeLayer(vec2 p, vec2 frag, float aa) {
   col = mix(LID_SHADOW, col, smoothstep(0.0, 0.2, su) * 0.75 + 0.25);
   col *= mix(0.72, 1.0, smoothstep(0.0, 0.07, sl));
   col *= 1.06; // slight overexposure, read as bloom
+  // The crescent is luminous: brighter and colder, washed toward blue-white.
+  col = mix(col, col * vec3(1.12, 1.2, 1.34) + vec3(0.04, 0.06, 0.1), u_crescent.x);
 
   // Iris: dark indigo with a faint purple tint, radial texture, thin violet rim.
   vec2 ic = irisCenter();
@@ -172,14 +185,15 @@ vec4 eyeLayer(vec2 p, vec2 frag, float aa) {
   q.x /= (1.0 - 0.15 * abs(u_gaze.x));
   float r = length(q);
   vec2 dir = q / max(r, 1e-4);
-  float pr = PUPIL_R * u_pupil;
+  float pr = PUPIL_R * u_pupil * (1.0 - 0.72 * u_crescent.x);
   float fib = fbm(dir * 5.0 + vec2(r * 3.0, -r * 2.0));
   vec3 iris = mix(IRIS, IRIS_LIGHT, smoothstep(pr, IRIS_R * 0.95, r) * (0.15 + 0.4 * fib));
   iris *= 0.85 + 0.3 * grain;
   float rim = smoothstep(IRIS_R - 0.035, IRIS_R - 0.01, r) * (1.0 - smoothstep(IRIS_R - 0.01, IRIS_R + aa, r));
   iris = mix(iris, IRIS_RIM, rim * 0.55);
   iris *= mix(0.45, 1.0, smoothstep(0.0, 0.16, su));
-  float irisMask = 1.0 - smoothstep(IRIS_R - aa, IRIS_R + aa, r);
+  // The crescent is mostly light: the iris thins to a violet haze around a small pupil.
+  float irisMask = (1.0 - smoothstep(IRIS_R - aa, IRIS_R + aa, r)) * (1.0 - 0.86 * u_crescent.x);
   col = mix(col, iris, irisMask);
 
   // Black pupil.
@@ -194,15 +208,17 @@ vec4 eyeLayer(vec2 p, vec2 frag, float aa) {
   float hl = 1.0 - smoothstep(HIGHLIGHT_R - aa, HIGHLIGHT_R + aa, d1);
   hl = max(hl, 0.9 * (1.0 - smoothstep(HIGHLIGHT2_R - aa, HIGHLIGHT2_R + aa, d2)));
   float halo = exp(-d1 * d1 / (HIGHLIGHT_R * HIGHLIGHT_R * 3.0)) * 0.25;
-  float lidClear = smoothstep(0.0, 0.03, su);
+  float lidClear = smoothstep(0.0, 0.03, su) * (1.0 - u_crescent.x);
   col = mix(col, HIGHLIGHT, clamp(hl + halo, 0.0, 1.0) * lidClear);
 
   vec4 acc = vec4(col * inside, inside);
 
   // Soft bloom spilling just outside the sclera.
   float outside = max(-min(su, sl), 0.0);
-  float bloom = exp(-outside * 22.0) * (1.0 - inside) * 0.16 * step(ax, 1.05) * smoothstep(1.05, 0.7, ax);
-  acc.rgb += SCLERA * bloom;
+  float glow = 0.16 + 0.5 * u_crescent.x;
+  float bloom = exp(-outside * mix(22.0, 13.0, u_crescent.x)) * (1.0 - inside) * glow
+    * step(ax, 1.05) * smoothstep(1.05, 0.7, ax);
+  acc.rgb += SCLERA * vec3(0.9, 0.97, 1.12) * bloom;
   acc.a = max(acc.a, bloom);
 
   // Thin dark lid outline, heavier on the upper lid.
@@ -212,8 +228,15 @@ vec4 eyeLayer(vec2 p, vec2 frag, float aa) {
   float lineU = 1.0 - smoothstep(tU - aa, tU + aa, abs(su + tU * 0.5));
   float tL = 0.008 * (0.4 + 0.6 * sh) + 0.003;
   float lineL = (1.0 - smoothstep(tL - aa, tL + aa, abs(sl + tL * 0.4))) * 0.8;
-  float ln = max(lineU, lineL) * cornerFade;
+  float ln = max(lineU, lineL) * cornerFade * (1.0 - 0.85 * u_crescent.x);
   acc = acc * (1.0 - ln) + vec4(LID_LINE * ln, ln);
+
+  // Faint upper-lid crease, a little above the open lid.
+  float creaseY = upperOpenY(p.x) * (0.55 + 0.45 * u_openU) + 0.075 + 0.04 * sh;
+  float crease = (1.0 - smoothstep(0.004, 0.004 + aa * 1.5, abs(p.y - creaseY)))
+    * smoothstep(0.85, 0.35, ax) * smoothstep(0.25, 0.7, u_openU) * (1.0 - u_crescent.x)
+    * (1.0 - inside) * 0.16;
+  acc = acc * (1.0 - crease) + vec4(RIPPLE * crease, crease);
 
   // Vibration arcs (outside the eye only).
   vec4 rp = ripples(p, aa) * (1.0 - inside) * (1.0 - ln);
@@ -229,11 +252,11 @@ float eyeLum(vec2 p, float aa) {
   vec2 ic = irisCenter();
   vec2 q = p - ic;
   q.x /= (1.0 - 0.15 * abs(u_gaze.x));
-  float iris = 1.0 - smoothstep(IRIS_R - aa, IRIS_R + aa, length(q));
+  float iris = (1.0 - smoothstep(IRIS_R - aa, IRIS_R + aa, length(q))) * (1.0 - 0.86 * u_crescent.x);
   float pr = PUPIL_R * u_pupil;
   vec2 h1 = ic + vec2(pr * 0.5 + 0.04, pr * 0.55 + 0.05);
-  float hl = 1.0 - smoothstep(HIGHLIGHT_R - aa, HIGHLIGHT_R + aa, length(p - h1));
-  return inside * max(0.85 - 0.78 * iris, hl);
+  float hl = (1.0 - smoothstep(HIGHLIGHT_R - aa, HIGHLIGHT_R + aa, length(p - h1))) * (1.0 - u_crescent.x);
+  return inside * max(0.85 - 0.78 * iris, hl) * (1.0 + 0.25 * u_crescent.x);
 }
 
 // ---- VHS -------------------------------------------------------------------------

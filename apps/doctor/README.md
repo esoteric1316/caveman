@@ -2,14 +2,16 @@
 
 A quiet desktop assistant with a single watching eye. Electron, React, TypeScript (strict), Vite.
 
-The UI is complete and runs on a built-in **mock AI provider**, so everything works offline today.
-Connecting a real API is one new file (see [How to connect a real AI API](#how-to-connect-a-real-ai-api)).
+DOCTOR talks through **DeepSeek** when a key is available, and falls back to a built-in offline
+**mock provider** otherwise, so the whole UI also works without a network. Adding another API is one
+new file (see [How to connect a real AI API](#how-to-connect-a-real-ai-api)).
 
 ## Quick start
 
 ```bash
 cd apps/doctor
-npm install        # also copies the MediaPipe runtime and downloads the face model (about 230 KB)
+npm install        # copies the MediaPipe runtime, downloads the face model (about 230 KB), creates .env
+# put your key in .env:   DEEPSEEK_API_KEY=sk-...
 npm run dev        # Electron with hot reload
 ```
 
@@ -23,7 +25,8 @@ npm run dev        # Electron with hot reload
 | `npm run dist`                    | Installers for the current OS (`dist:win`, `dist:mac`, `dist:linux` for one target) into `release/` |
 | `npm run assets`                  | Re-fetch the MediaPipe wasm and the face model                                                      |
 
-Configuration lives in `.env` (copy `.env.example`). No key is ever hardcoded.
+Configuration lives in `.env`, which `npm install` creates from `.env.example` and git ignores. No key
+is ever hardcoded or committed.
 
 ### Keyboard
 
@@ -60,11 +63,13 @@ src/
       state/AssistantController.ts  the only code that touches the provider, mic, camera and tools
       eye/                        animator (pure), shader, WebGL and Canvas 2D renderers, look.ts
       tracking/                   face worker (MediaPipe), FaceTracker, One Euro filter, gaze logic
-      ai/                         AIProvider contract, MockProvider, registry, helpers
-      ai/providers/               one file per provider, auto-registered
+      ai/                         AIProvider contract, MockProvider, registry, helpers,
+                                  openaiCompatible.ts (any OpenAI-style chat API), emotion inference
+      ai/providers/               one file per provider, auto-registered (mock.ts, deepseek.ts)
+      personality/doctor.ts       DOCTOR's persona and system prompt: edit here to change its voice
       tools/                      Tools contract, ToolRunner (permission, confirmation, log)
       audio/                      Recorder (mic) and SpeechPlayer (audio + word timing)
-      components/                 status bar, chat, input, subtitles, settings, dev menu, dialogs
+      components/                 status bar, chat, input, settings, dev menu, dialogs
       widget/                     the desktop widget
 ```
 
@@ -74,28 +79,51 @@ src/
 
 `idle → listening → thinking → speaking → idle`, with `error` (and its `offline` variant) reachable from
 any state. `transition()` in `state/machine.ts` is pure and unit-tested. Only `AssistantController`
-dispatches events into it; the eye, the subtitles and the status bar only read it. UI components
+dispatches events into it; the eye, the chat panel and the status bar only read it. UI components
 call controller methods and never call the provider.
 
 ### The eye
 
-The eye is one WebGL fragment shader (`eye/shader.ts`). It draws the almond lids, the shaded
-off-white sclera, the textured charcoal iris, the pupil and its single highlight, the lid outline and
-the faint crease, then a subtle VHS pass: scanlines, a cool chromatic split, blue-violet grain, an
-occasional thin tracking streak and light flicker. Without WebGL, a Canvas 2D renderer draws the same
-eye with no VHS pass.
+The eye is one WebGL fragment shader (`eye/shader.ts`), matched to the reference frames. It draws:
 
-`eye/animator.ts` is plain TypeScript and turns state + emotion + gaze into per-frame values. It
-handles blinks every 3–7 s, small idle glances, and eased 300–600 ms transitions. It also adds lid
-twitches on stressed words, a sideways drift while thinking, and the near-closed, noisy error eye.
-`eye/expression.ts` holds the table of states and emotions. Speaking interpolates from neutral toward
-the reply's emotion by its intensity (0–1).
+- a grainy almond eye on a dark navy background with blue-violet grain and specks
+- a bluish sclera, darker at the corners and under the upper lid's shadow
+- an indigo iris with a thin violet rim, a black pupil and two highlights
+- a thin dark lid outline and a faint crease
 
-**To match the reference GIF**, tune `eye/look.ts`. Every color and proportion is there, and the
-shader is generated from it.
+An always-on VHS pass adds scanlines, a cyan/magenta chromatic split, sliding magenta/cyan tracking
+lines, glitch slices that shift part of the picture sideways for a few frames, bloom and flicker. The
+VHS slider in Settings scales it from a floor; it never turns off. Without WebGL, a Canvas 2D renderer
+draws the same eye with no VHS pass.
 
-The render loop stops while the window is hidden, caps the device pixel ratio, and runs the widget at
-30 fps. Reduced motion (system setting or Settings) turns off glances, streaks and flicker. Blinks
+The eye has six poses (`EYE_POSES` in `eye/expression.ts`), set only with the lids and the pupil:
+
+| Pose          | Lids                                      | Used for                               |
+| ------------- | ----------------------------------------- | -------------------------------------- |
+| wide          | fully open, faint vibration arcs fade in  | curious, interested, surprised         |
+| normal        | relaxed open                              | calm, neutral                          |
+| narrowed      | lowered about 30%                         | suspicious, serious, focused           |
+| half-lidded   | lowered about 55%                         | tired, bored                           |
+| crescent      | curled into a glowing blue-white crescent | smug, amused (cold, pleased, menacing) |
+| thin crescent | only a thin glowing lower arc remains     | faint amusement                        |
+
+At rest the eye is slightly narrowed. While idle it drifts between poses, scans the room and blinks.
+
+`eye/animator.ts` is plain TypeScript. It turns the state, emotion and gaze into per-frame values,
+and it moves like worn tape, not a camera gimbal:
+
+- The pupil follows its target (the cursor, or your face when the camera is on) on an irregular tape
+  clock. It moves in small, quantized, jittery jumps, and sometimes holds, then snaps.
+- The lids advance at film rate (24 fps), so transitions read as frames.
+- Blinks are quick, every 3–7 s, sometimes as a glitchy double blink.
+- While DOCTOR replies, the lids follow the reply's emotion and intensity. They flick with every word
+  and more on stressed words. A new emotion tag mid-reply takes effect when that sentence is spoken.
+
+Every color and proportion is in `eye/look.ts`, and the shader is generated from it.
+
+The render loop stops while the window is hidden, adapts its resolution to hold the frame rate,
+caps the device pixel ratio, and runs the widget at 30 fps. Reduced motion (the system setting or
+Settings) turns off the tape jitter, film stepping, glances, idle drift, glitches and flicker. Blinks
 stay.
 
 ### Face tracking
@@ -119,10 +147,17 @@ When the camera is on, `FaceTracker` opens **one** camera stream. It hands a clo
 
 ### Desktop widget
 
-A 140×90 frameless, transparent, always-on-top window that shows only the eye, with the same states.
-Drag it to move it (its position is saved). Click it to open the main window. Right-click for
-Open / Mute microphone / Hide widget / Quit. The tray menu toggles the widget and launch on startup.
-Closing the main window hides it to the tray.
+DOCTOR is always watching. Whenever the main window is minimized, hidden or closed (to the tray), a
+140×90 frameless, transparent, always-on-top widget appears in the corner, showing only the eye. It
+hides again when the main window comes back. The widget mirrors the main eye's state and emotion over
+IPC, keeps blinking and scanning when idle, and follows the cursor (or your face) with the same tape
+movement.
+
+- Drag the widget to move it; its position is saved.
+- Click it to open the main window.
+- Right-click for Open / Mute microphone / Hide widget / Quit. Hide keeps it away until the main
+  window has been shown again.
+- "Watch from the corner" in Settings and in the tray menu turns the widget off or on.
 
 ### Tools and permissions
 
@@ -153,33 +188,108 @@ and `system.info`. The `source` argument (`user` or `ai`) is in place for when a
 ### Errors never crash
 
 Denied permissions, missing devices, a lost network and API errors show in the status bar (dim amber
-dot), put the eye in the error or offline state, and add a line to the conversation. Each part of the
-UI has its own React error boundary. Type `/fail` or `/offline` to the mock provider to see it.
+dot), put the eye in the error or offline state, and add a line to the conversation. A missing or
+rejected key, an exhausted balance, rate limits and server errors all mark the AI dot. A
+missing key shows on the AI dot at startup, before the first message. Each part of the UI has its
+own React error boundary. Type `/fail` or `/offline` to the mock provider to see it.
 
 ## How to connect a real AI API
+
+### DeepSeek (built in)
+
+1. Get a key at [platform.deepseek.com](https://platform.deepseek.com/api_keys).
+2. Put it in `apps/doctor/.env`, which `npm install` creates and git ignores:
+
+   ```bash
+   DEEPSEEK_API_KEY=sk-your-key
+   ```
+
+   Or open Settings, choose DeepSeek and paste the key. Settings stores it encrypted with the OS
+   keychain (Electron `safeStorage`). A stored key wins over `.env`.
+
+3. Run `npm run dev`. With a key present, DOCTOR uses DeepSeek (`https://api.deepseek.com`, model
+   `deepseek-chat`, streamed) until you pick another provider in Settings. Without a key it uses the
+   mock. `DOCTOR_DEFAULT_PROVIDER`, `DOCTOR_PROVIDER_BASE_URL` and `DOCTOR_PROVIDER_MODEL` in `.env`
+   override the choice, the base URL and the model.
+
+The key stays in the main process. The renderer only sends `Authorization: Bearer {{API_KEY}}`, and
+the main process fills in the selected provider's key, only for that provider's base URL. DeepSeek is
+text only: speech input and image analysis say so instead of failing. Replies stay silent (no voice
+yet); the eye still follows their rhythm.
+
+DOCTOR's personality is the system prompt in `src/renderer/src/personality/doctor.ts`. Edit `PERSONA`
+to change how it talks. `buildSystemPrompt()` appends the emotion instruction: the model starts each
+reply with `[emotion: smug 0.8]`, and may add a new tag before a later sentence when its mood
+shifts. Tags are stripped from the text. If a reply has no tag, `ai/emotion.ts` infers an emotion from
+the text.
+
+### Another OpenAI-compatible API (OpenRouter, a local server…)
+
+One entry in `src/shared/providers.ts`:
+
+```ts
+openrouter: {
+  id: 'openrouter',
+  name: 'OpenRouter',
+  baseUrl: 'https://openrouter.ai/api/v1',
+  model: 'deepseek/deepseek-chat',
+},
+```
+
+and one file, `src/renderer/src/ai/providers/openrouter.ts`, shaped like `deepseek.ts`:
+
+```ts
+import { PROVIDER_PRESETS } from '@shared/providers';
+import { buildSystemPrompt } from '../../personality/doctor';
+import { createOpenAICompatibleProvider } from '../openaiCompatible';
+import type { ProviderDescriptor } from '../types';
+
+const preset = PROVIDER_PRESETS.openrouter;
+
+export const provider: ProviderDescriptor = {
+  id: preset.id,
+  name: preset.name,
+  description: `Streams replies from ${preset.model} through OpenRouter.`,
+  needsApiKey: true,
+  needsBaseUrl: true,
+  defaultBaseUrl: preset.baseUrl,
+  defaultModel: preset.model,
+  create: (ctx) =>
+    createOpenAICompatibleProvider(ctx, {
+      id: preset.id,
+      label: preset.name,
+      systemPrompt: buildSystemPrompt,
+    }),
+};
+```
+
+Its key is read from `OPENROUTER_API_KEY` (the id in capitals plus `_API_KEY`), or from Settings.
+
+### Any other API
 
 1. **Create one file** in `src/renderer/src/ai/providers/`, for example `myApi.ts`. Every file there
    that exports `provider` is registered automatically. Nothing else needs editing.
 2. Implement `AIProvider` from `src/renderer/src/ai/types.ts`:
 
-   | Method                             | Returns                                                                                                                                               |
-   | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `sendMessage(history, { signal })` | An async iterable of `{type:'emotion'}`, `{type:'text', delta}` and a final `{type:'done', text, emotion, intensity}`                                 |
-   | `transcribe(audio)`                | The text of a recorded utterance (`audio` is a webm/opus `Blob`)                                                                                      |
-   | `speak(text)`                      | `{ audio, words, durationMs }`. `audio` is any format `decodeAudioData` plays, or `null` for silent. `words` are the timings that drive the subtitles |
-   | `analyzeImage(image, prompt)`      | A text description                                                                                                                                    |
-   | `onPush(listener)` (optional)      | Lets the provider speak unprompted: the eye looks at the user, blinks, then speaks                                                                    |
-   | `listVoices()` (optional)          | Voices for the Settings menu                                                                                                                          |
+   | Method                             | Returns                                                                                                                                            |
+   | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `sendMessage(history, { signal })` | An async iterable of `{type:'emotion'}`, `{type:'text', delta}` and a final `{type:'done', text, emotion, intensity}`                              |
+   | `transcribe(audio)`                | The text of a recorded utterance (`audio` is a webm/opus `Blob`)                                                                                   |
+   | `speak(text)`                      | `{ audio, words, durationMs }`. `audio` is any format `decodeAudioData` plays, or `null` for silent. `words` are the timings the eye's lids follow |
+   | `analyzeImage(image, prompt)`      | A text description                                                                                                                                 |
+   | `onPush(listener)` (optional)      | Lets the provider speak unprompted: the eye looks at the user, blinks, then speaks                                                                 |
+   | `listVoices()` (optional)          | Voices for the Settings menu                                                                                                                       |
 
 3. Make every HTTP call through `ctx.fetch(...)`. It streams through the main process and
    puts the stored key wherever a header says `{{API_KEY}}`. Requests can only go to the base URL set
    in Settings, and only while Network and AI API are on. Throw `ProviderError` with a `kind`
    (`network` makes the eye show offline).
 4. Run `npm run dev`, open Settings, choose your provider, set the base URL and model, and paste the
-   key. It is stored encrypted. For local development you can set `DOCTOR_API_KEY` in `.env` instead.
+   key. It is stored encrypted. For local development you can set `<ID>_API_KEY` (for example
+   `MY_API_API_KEY`) or `DOCTOR_API_KEY` in `.env` instead.
 
-`ai/helpers.ts` has `readSSE()` for Server-Sent Event streams, plus `extractEmotionTag()` and
-`EMOTION_INSTRUCTION` for asking a model to begin each reply with `[emotion: curious 0.7]`.
+`ai/helpers.ts` has `readSSE()` for Server-Sent Event streams, `EmotionTagParser` for streamed
+`[emotion: curious 0.7]` tags, and `EMOTION_INSTRUCTION` for asking a model to write them.
 
 A complete example for an API that streams SSE events shaped like `{"delta": "..."}`
 (adapt the URL, body and parsing to your API):
@@ -276,14 +386,19 @@ export const provider: ProviderDescriptor = {
 };
 ```
 
-The emotions DOCTOR understands are `neutral`, `curious`, `interested`, `surprised`, `suspicious`,
-`serious`, `focused`, `tired` and `bored` (`src/shared/types.ts`).
+The emotions DOCTOR understands are `neutral`, `calm`, `curious`, `interested`, `surprised`,
+`suspicious`, `serious`, `focused`, `tired`, `bored`, `amused` and `smug` (`src/shared/types.ts`).
 
 ## Developer menu
 
-Ctrl/⌘ + Shift + D opens it. It can override the eye's state, emotion, intensity, lid openness, pupil
-size and gaze, and it shows the face tracking debug view. It can also trigger a blink, an incoming
-(unprompted) message, error and offline states, recovery, and analysis of one camera frame.
+Ctrl/⌘ + Shift + D opens it. With "override the eye" on, it can set the state, any of the six poses
+(wide, normal, narrowed, half-lidded, crescent, thin crescent) and any emotion. Choosing an emotion makes
+the eye speak, since emotions show while speaking. It can also set intensity, lid openness, pupil
+size and gaze, and it shows the face tracking debug view. Its buttons trigger a blink, a word twitch,
+an incoming (unprompted) message, the error and offline states, recovery, and analysis of one
+camera frame.
+
+To see the crescent with the mock provider, say "thanks" or "haha".
 
 ## Notes
 

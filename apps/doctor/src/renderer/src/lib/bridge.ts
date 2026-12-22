@@ -6,6 +6,7 @@ import type {
   InvokeChannel,
   InvokeChannels,
 } from '@shared/ipc';
+import { apiKeyEnvVar } from '@shared/providers';
 import type { Settings } from '@shared/types';
 
 /**
@@ -38,7 +39,12 @@ function createBrowserBridge(): DoctorBridge {
       queueMicrotask(() => emit('settings:changed', next));
       return next;
     },
-    'secrets:status': () => ({ encryptionAvailable: false, hasKey: false, fromEnv: false }),
+    'secrets:status': (providerId) => ({
+      encryptionAvailable: false,
+      hasKey: false,
+      fromEnv: false,
+      envVar: apiKeyEnvVar(providerId),
+    }),
     'secrets:setKey': () => unavailable,
     'secrets:clearKey': () => unavailable,
     'fs:pickFile': () => unavailable,

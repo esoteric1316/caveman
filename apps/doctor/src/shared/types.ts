@@ -5,6 +5,7 @@ export type AssistantState = (typeof ASSISTANT_STATES)[number];
 
 export const EMOTIONS = [
   'neutral',
+  'calm',
   'curious',
   'interested',
   'surprised',
@@ -13,6 +14,8 @@ export const EMOTIONS = [
   'focused',
   'tired',
   'bored',
+  'amused',
+  'smug',
 ] as const;
 export type Emotion = (typeof EMOTIONS)[number];
 
@@ -44,6 +47,11 @@ export interface ProviderSettings {
 
 export interface Settings {
   provider: ProviderSettings;
+  /**
+   * False until the user picks a provider in Settings. Until then DOCTOR picks one
+   * at startup: DeepSeek when its key is available, otherwise the offline mock.
+   */
+  providerChosen: boolean;
   voice: string;
   /** 0..1 strength of the VHS treatment. */
   vhsIntensity: number;
@@ -78,6 +86,8 @@ export interface SharedEyeState {
   intensity: number;
   /** Timestamp (ms, performance clock of the sender is irrelevant: a counter) of the last stressed word. */
   stressToken: number;
+  /** Increments on every spoken word; drives small lid motions with the rhythm of the text. */
+  wordToken: number;
   blinkToken: number;
   vhsIntensity: number;
   reducedMotion: boolean;
@@ -138,6 +148,19 @@ export type SecurePortMessage =
   | { type: 'head'; status: number; headers: Record<string, string> }
   | { type: 'chunk'; data: Uint8Array }
   | { type: 'end' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; kind: SecureErrorKind };
+
+/** Why a secure request failed: no key, blocked by settings, network failure or aborted. */
+export type SecureErrorKind = 'auth' | 'config' | 'network' | 'aborted';
+
+/** What the main process knows about the API key for one provider (never the key itself). */
+export interface KeyStatus {
+  encryptionAvailable: boolean;
+  hasKey: boolean;
+  /** True when the key comes from an environment variable (.env in development). */
+  fromEnv: boolean;
+  /** The environment variable the key is read from, e.g. DEEPSEEK_API_KEY. */
+  envVar: string;
+}
 
 export type WidgetMenuAction = 'open' | 'toggle-mute' | 'hide' | 'quit';

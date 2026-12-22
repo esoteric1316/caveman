@@ -43,6 +43,25 @@ const RULES: Rule[] = [
     ],
   },
   {
+    test: /\b(ha(ha)+|lol|funny|joke|thanks|thank you|clever)\b/i,
+    replies: [
+      [
+        {
+          text: 'Of course. I did tell you it would work. I do enjoy being right.',
+          emotion: 'smug',
+          intensity: 0.85,
+        },
+      ],
+      [
+        {
+          text: 'How charming. Do that again, I was not quite finished observing.',
+          emotion: 'amused',
+          intensity: 0.4,
+        },
+      ],
+    ],
+  },
+  {
     test: /\b(wow|amazing|incredible|unbelievable|no way)\b|!{2,}/i,
     replies: [
       [

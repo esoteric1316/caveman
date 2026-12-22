@@ -9,19 +9,13 @@ import type {
   Settings,
 } from '@shared/types';
 import type { Attachment, ChatMessage } from '../ai/types';
+import type { EyePose } from '../eye/expression';
 import type { ActivityEntry, ConfirmRequest } from '../tools/types';
 import { initialMachineState, transition, type MachineEvent, type MachineState } from './machine';
 
 export interface DeviceState {
   status: DeviceStatus;
   detail: string;
-}
-
-export interface Subtitle {
-  id: number;
-  words: string[];
-  visible: number;
-  fading: boolean;
 }
 
 export interface DevOverrides {
@@ -32,6 +26,8 @@ export interface DevOverrides {
   open: number | null;
   pupil: number | null;
   gaze: { x: number; y: number } | null;
+  /** A named eye pose (wide, narrowed, crescent...) overriding the lids. */
+  pose: EyePose | null;
 }
 
 export interface PendingConfirm extends ConfirmRequest {
@@ -45,7 +41,6 @@ export interface AppState {
   /** The eye looks straight at the user before an unprompted message. */
   attending: boolean;
   messages: ChatMessage[];
-  subtitle: Subtitle | null;
   devices: Record<PermissionKey, DeviceState>;
   settings: Settings;
   settingsLoaded: boolean;
@@ -62,6 +57,7 @@ export interface AppState {
   cameraStream: MediaStream | null;
   recording: null | 'toggle' | 'ptt';
   stressToken: number;
+  wordToken: number;
   blinkToken: number;
   systemReducedMotion: boolean;
 }
@@ -74,7 +70,6 @@ export const initialAppState = (): AppState => ({
   intensity: 0,
   attending: false,
   messages: [],
-  subtitle: null,
   devices: {
     camera: device('off', 'Camera off'),
     microphone: device('off', 'Microphone off'),
@@ -98,6 +93,7 @@ export const initialAppState = (): AppState => ({
     open: null,
     pupil: null,
     gaze: null,
+    pose: null,
   },
   activity: [],
   confirms: [],
@@ -107,6 +103,7 @@ export const initialAppState = (): AppState => ({
   cameraStream: null,
   recording: null,
   stressToken: 0,
+  wordToken: 0,
   blinkToken: 0,
   systemReducedMotion: false,
 });

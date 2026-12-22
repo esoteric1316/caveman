@@ -4,6 +4,7 @@
  */
 import type {
   CursorSample,
+  KeyStatus,
   FaceSample,
   PickedFile,
   Result,
@@ -19,12 +20,9 @@ import type {
 export interface InvokeChannels {
   'settings:get': { args: []; result: Settings };
   'settings:update': { args: [patch: Partial<Settings>]; result: Settings };
-  'secrets:status': {
-    args: [];
-    result: { encryptionAvailable: boolean; hasKey: boolean; fromEnv: boolean };
-  };
-  'secrets:setKey': { args: [key: string]; result: Result<true> };
-  'secrets:clearKey': { args: []; result: Result<true> };
+  'secrets:status': { args: [providerId: string]; result: KeyStatus };
+  'secrets:setKey': { args: [providerId: string, key: string]; result: Result<true> };
+  'secrets:clearKey': { args: [providerId: string]; result: Result<true> };
   'fs:pickFile': { args: []; result: Result<PickedFile | null> };
   'screen:capture': { args: []; result: Result<ScreenCapture> };
   'system:info': { args: []; result: Result<SystemInfo> };

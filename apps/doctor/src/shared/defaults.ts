@@ -2,8 +2,9 @@ import type { Settings } from './types';
 
 export const DEFAULT_SETTINGS: Settings = {
   provider: { id: 'mock', baseUrl: '', model: '' },
+  providerChosen: false,
   voice: 'default',
-  vhsIntensity: 0.6,
+  vhsIntensity: 0.75,
   faceTracking: true,
   reducedMotion: 'system',
   showWebcamPreview: true,
@@ -36,6 +37,7 @@ export function sanitizeSettings(input: unknown, base: Settings = DEFAULT_SETTIN
       baseUrl: str(provider.baseUrl, base.provider.baseUrl),
       model: str(provider.model, base.provider.model, 128),
     },
+    providerChosen: bool(raw.providerChosen, base.providerChosen),
     voice: str(raw.voice, base.voice, 128),
     vhsIntensity: clamp01(raw.vhsIntensity, base.vhsIntensity),
     faceTracking: bool(raw.faceTracking, base.faceTracking),

@@ -32,8 +32,8 @@ if (!app.requestSingleInstanceLock()) {
       hardenSession();
       serveRenderer(join(import.meta.dirname, '../renderer'));
 
-      const settings = new SettingsStore();
       const secrets = new SecretStore();
+      const settings = new SettingsStore((id) => secrets.hasKey(id));
       const wm = new WindowManager(new WindowStateStore());
       windows = wm;
 
@@ -42,7 +42,7 @@ if (!app.requestSingleInstanceLock()) {
 
       wm.createMain();
       wm.main?.webContents.on('did-finish-load', () => wm.resendVisibility());
-      if (settings.get().widgetEnabled) wm.createWidget();
+      wm.setWidgetEnabled(settings.get().widgetEnabled);
       cleanups.push(createTray(wm, settings));
       applyLoginItem(settings.get().launchOnStartup);
 
@@ -51,7 +51,7 @@ if (!app.requestSingleInstanceLock()) {
       cleanups.push(
         settings.onChange((s) => {
           wm.send('all', 'settings:changed', s);
-          if (s.widgetEnabled !== lastWidget) wm.setWidgetVisible(s.widgetEnabled);
+          if (s.widgetEnabled !== lastWidget) wm.setWidgetEnabled(s.widgetEnabled);
           if (s.launchOnStartup !== lastLogin) applyLoginItem(s.launchOnStartup);
           lastWidget = s.widgetEnabled;
           lastLogin = s.launchOnStartup;

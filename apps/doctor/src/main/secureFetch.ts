@@ -9,8 +9,8 @@ const KEY_TOKEN = '{{API_KEY}}';
 
 /**
  * Streams HTTP responses for AI providers over a MessagePort. The renderer never
- * sees the API key: header values containing {{API_KEY}} are filled in here,
- * and only for the origin configured in Settings.
+ * sees the API key: header values containing {{API_KEY}} are filled in here with
+ * the key of the selected provider, and only for the origin configured in Settings.
  */
 export function registerSecureFetch(
   settings: SettingsStore,
@@ -28,18 +28,18 @@ export function registerSecureFetch(
       }
     };
     if (!isTrustedSender(event.sender.id)) {
-      post({ type: 'error', message: 'Untrusted sender.' });
+      post({ type: 'error', message: 'Untrusted sender.', kind: 'config' });
       port.close();
       return;
     }
     const s = settings.get();
     const checked = checkSecureRequest(req, s.provider.baseUrl, s.permissions);
     if (!checked.ok) {
-      post({ type: 'error', message: checked.error });
+      post({ type: 'error', message: checked.error, kind: 'config' });
       port.close();
       return;
     }
-    void run(checked.request, port, post, secrets);
+    void run(checked.request, s.provider.id, port, post, secrets);
   };
   ipcMain.on(SECURE_FETCH_CHANNEL, handler);
   return () => ipcMain.off(SECURE_FETCH_CHANNEL, handler);
@@ -47,6 +47,7 @@ export function registerSecureFetch(
 
 async function run(
   req: SecureRequest,
+  providerId: string,
   port: MessagePortMain,
   post: (msg: SecurePortMessage) => void,
   secrets: SecretStore,
@@ -60,9 +61,14 @@ async function run(
 
   const headers: Record<string, string> = {};
   const needsKey = Object.values(req.headers ?? {}).some((v) => v.includes(KEY_TOKEN));
-  const key = needsKey ? secrets.getKey() : '';
+  const key = needsKey ? secrets.getKey(providerId) : '';
   if (needsKey && !key) {
-    post({ type: 'error', message: 'No API key is set. Add one in Settings.' });
+    const envVar = secrets.status(providerId).envVar;
+    post({
+      type: 'error',
+      message: `No API key is set. Put ${envVar} in .env or paste the key in Settings.`,
+      kind: 'auth',
+    });
     port.close();
     return;
   }
@@ -90,8 +96,12 @@ async function run(
     }
     post({ type: 'end' });
   } catch (error) {
-    const message = controller.signal.aborted ? 'Request aborted.' : (error as Error).message;
-    post({ type: 'error', message });
+    const aborted = controller.signal.aborted;
+    post({
+      type: 'error',
+      message: aborted ? 'Request aborted.' : (error as Error).message,
+      kind: aborted ? 'aborted' : 'network',
+    });
   } finally {
     port.close();
   }

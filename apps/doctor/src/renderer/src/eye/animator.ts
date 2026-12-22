@@ -1,5 +1,5 @@
 import type { AssistantState, Emotion } from '@shared/types';
-import { clamp, faceDilation, targetExpression } from './expression';
+import { EYE_POSES, clamp, faceDilation, targetExpression, type EyePose } from './expression';
 
 export type GazeMode = 'face' | 'mouse' | 'search' | 'center';
 
@@ -7,6 +7,8 @@ export interface EyeOverrides {
   open?: number;
   pupil?: number;
   gaze?: { x: number; y: number };
+  /** Force one of the named poses (wide, narrowed, crescent...). */
+  pose?: EyePose;
 }
 
 export interface EyeLayout {
@@ -28,6 +30,8 @@ export interface EyeInputs {
   vhs: number;
   /** Increments on each stressed word while speaking. */
   stressToken: number;
+  /** Increments on every spoken word: small lid motions follow the rhythm of the text. */
+  wordToken: number;
   /** Increments whenever a blink should happen now (e.g. face found again). */
   blinkToken: number;
   overrides: EyeOverrides | null;
@@ -53,6 +57,10 @@ export interface EyeFrame {
   seed: number;
   /** 0..1 strength of the vibration arcs; follows how wide the eye is open. */
   ripple: number;
+  /** 0..1 how far the eye has curled into the glowing crescent. */
+  crescent: number;
+  /** Crescent thickness: upper edge as a fraction of the lower lid depth (1 = closed). */
+  cut: number;
   /** Horizontal glitch slice: center y, half height and sideways shift, all in CSS px. */
   glitchY: number;
   glitchH: number;
@@ -71,22 +79,28 @@ const smoothstep = (a: number, b: number, x: number): number => {
 };
 
 /**
- * Lid "moods" the eye drifts between while idle, matching the reference frames:
- * half-lidded, relaxed and wide open (wide brings out the vibration arcs).
+ * Poses the eye drifts between while idle: mostly the slightly narrowed rest,
+ * sometimes narrowed, normal, wide (with the vibration arcs), half-lidded, and
+ * now and then a short smug crescent.
  */
-export const MOODS = [
-  { open: 0.6, weight: 3 },
-  { open: 0.85, weight: 3 },
-  { open: 1.0, weight: 2 },
-  { open: 1.3, weight: 3 },
-] as const;
+export const MOODS: ReadonlyArray<{ pose: EyePose | 'rest'; weight: number }> = [
+  { pose: 'rest', weight: 4 },
+  { pose: 'narrowed', weight: 2 },
+  { pose: 'normal', weight: 2 },
+  { pose: 'wide', weight: 2 },
+  { pose: 'half-lidded', weight: 1 },
+  { pose: 'crescent', weight: 0.6 },
+];
 
 /** Arc strength for a given lid openness: none below ~1.06, full at ~1.24. */
 export const rippleFor = (open: number): number => smoothstep(1.06, 1.24, open);
 
-const BLINK_CLOSE = 0.075;
-const BLINK_HOLD = 0.02;
-const BLINK_OPEN = 0.14;
+/** Lids, blinks and arcs update at film rate: transitions read as frames, not tweens. */
+export const FILM_FPS = 24;
+
+const BLINK_CLOSE = 0.06;
+const BLINK_HOLD = 0.03;
+const BLINK_OPEN = 0.11;
 const BLINK_TOTAL = BLINK_CLOSE + BLINK_HOLD + BLINK_OPEN;
 
 /** Blink curve: 0 = open, 1 = closed. */
@@ -97,10 +111,15 @@ export function blinkCurve(t: number): number {
   return 1 - smoothstep(0, BLINK_OPEN, t - BLINK_CLOSE - BLINK_HOLD);
 }
 
+/** The VHS treatment is always on; the setting scales it from this floor up. */
+export const vhsStrength = (setting: number): number => 0.35 + 0.65 * clamp(setting, 0, 1);
+
 /**
- * Turns high-level inputs (state, emotion, gaze target) into smooth per-frame
- * eye parameters: blinking, glances, easing between expressions, VHS events.
- * Pure TypeScript with an injectable random source so it is unit-testable.
+ * Turns high-level inputs (state, emotion, gaze target) into per-frame eye
+ * parameters. Motion is deliberately worn-tape, not camera-gimbal: the gaze
+ * moves in small discrete jumps on a jittery tape clock with occasional
+ * hold-then-snap, and the lids advance at film rate. Pure TypeScript with an
+ * injectable random source so it is unit-testable.
  */
 export class EyeAnimator {
   private time = 0;
@@ -108,6 +127,8 @@ export class EyeAnimator {
   private frame: EyeFrame;
 
   private open = 1;
+  private crescent = 0;
+  private cut = 0.42;
   private pupil = 1;
   private gazeX = 0;
   private gazeY = 0;
@@ -116,12 +137,23 @@ export class EyeAnimator {
   private shiftY = 0;
   private noise = 0;
 
+  // Tape-stepped gaze.
+  private nextTapeAt = 0;
+  private holdUntil = 0;
+  private snapNext = false;
+  private jitterX = 0;
+  private jitterY = 0;
+  private wobbleX = 0;
+
   private nextBlinkAt: number;
   private blinkStart = -1;
   private pendingDouble = false;
   private lastBlinkToken = 0;
   private lastStressToken = 0;
+  private lastWordToken = 0;
   private stressKick = 0;
+  private wordKick = 0;
+  private wordSign = 1;
 
   private glanceX = 0;
   private glanceY = 0;
@@ -131,9 +163,10 @@ export class EyeAnimator {
   private thinkingSide = 1;
   private lastState: AssistantState = 'idle';
 
-  private mood = 1;
-  private moodTarget = 1;
+  private mood: EyePose | 'rest' = 'rest';
   private nextMoodAt = 2.5;
+
+  private filmFrame = -1;
 
   private nextGlitchAt: number;
   private glitchEnd = -1;
@@ -146,7 +179,7 @@ export class EyeAnimator {
 
   constructor(private readonly random: () => number = Math.random) {
     this.nextBlinkAt = this.rand(2, 5);
-    this.nextGlitchAt = this.rand(2, 6);
+    this.nextGlitchAt = this.rand(1.5, 4);
     this.frame = this.emptyFrame();
   }
 
@@ -172,6 +205,7 @@ export class EyeAnimator {
       this.initialized = true;
       this.lastBlinkToken = input.blinkToken;
       this.lastStressToken = input.stressToken;
+      this.lastWordToken = input.wordToken;
       this.frame.cx = input.layout.cx;
       this.frame.cy = input.layout.cy;
       this.frame.halfWidth = input.layout.halfWidth;
@@ -182,17 +216,18 @@ export class EyeAnimator {
     // State entry effects.
     if (input.state !== this.lastState) {
       if (input.state === 'thinking') this.thinkingSide = this.random() < 0.5 ? -1 : 1;
+      if (input.state !== 'idle') this.mood = 'rest';
       this.lastState = input.state;
     }
 
-    // ---- Blinking -------------------------------------------------------
+    // ---- Blinking: quick, every 3-7 s, sometimes a glitchy double ---------
     if (input.blinkToken !== this.lastBlinkToken) {
       this.lastBlinkToken = input.blinkToken;
       this.blink();
     }
     if (input.state !== 'error' && t >= this.nextBlinkAt && this.blinkStart < 0) {
       this.blinkStart = t;
-      this.pendingDouble = !reduced && this.random() < 0.12;
+      this.pendingDouble = !reduced && this.random() < 0.18;
       this.nextBlinkAt = t + this.rand(3, 7) * expr.blinkRate;
     }
     let blink = 0;
@@ -202,7 +237,7 @@ export class EyeAnimator {
       if (bt >= BLINK_TOTAL) {
         if (this.pendingDouble) {
           this.pendingDouble = false;
-          this.blinkStart = t + 0.06;
+          this.blinkStart = t + this.rand(0.03, 0.09);
         } else {
           this.blinkStart = -1;
         }
@@ -210,26 +245,48 @@ export class EyeAnimator {
     }
     if (input.state === 'error') this.nextBlinkAt = Math.max(this.nextBlinkAt, t + 2);
 
-    // ---- Openness -------------------------------------------------------
+    // ---- Lids -----------------------------------------------------------
     if (input.stressToken !== this.lastStressToken) {
       this.lastStressToken = input.stressToken;
       if (input.state === 'speaking') this.stressKick = 1;
     }
+    if (input.wordToken !== this.lastWordToken) {
+      this.lastWordToken = input.wordToken;
+      if (input.state === 'speaking') {
+        this.wordKick = this.rand(0.55, 1);
+        this.wordSign = this.random() < 0.75 ? 1 : -1;
+      }
+    }
     this.stressKick = approach(this.stressKick, 0, dt, 0.12);
-    // Idle and listening drift between half-lidded and wide open.
-    const moody = !reduced && (input.state === 'idle' || input.state === 'listening');
-    if (moody && t >= this.nextMoodAt) {
-      this.moodTarget = this.pickMood(input.state === 'listening');
-      this.nextMoodAt = t + this.rand(2.8, 6.5);
+    this.wordKick = approach(this.wordKick, 0, dt, 0.07);
+
+    // Idle drifts between poses; the rest of the time the state and emotion decide.
+    if (!reduced && input.state === 'idle' && t >= this.nextMoodAt) {
+      this.mood = this.pickMood();
+      const short = this.mood === 'crescent' || this.mood === 'wide';
+      this.nextMoodAt = t + (short ? this.rand(1.6, 3.2) : this.rand(2.8, 6.5));
     }
-    if (!moody) this.moodTarget = 1;
-    this.mood = approach(this.mood, this.moodTarget, dt, 0.32);
-    let openTarget = input.overrides?.open ?? expr.open * this.mood;
-    if (input.state === 'speaking') {
-      openTarget += 0.06 * this.stressKick;
-      if (!reduced) openTarget += 0.02 * Math.sin(t * 5.3) * Math.sin(t * 2.1);
+    const pose =
+      input.overrides?.pose !== undefined
+        ? EYE_POSES[input.overrides.pose]
+        : input.state === 'idle' && this.mood !== 'rest'
+          ? EYE_POSES[this.mood]
+          : expr;
+    let openTarget = input.overrides?.open ?? pose.open;
+    let cutTarget = pose.cut;
+    if (input.state === 'speaking' && !reduced) {
+      // The lids answer the rhythm of the text: a flick per word, more on stressed
+      // words, stronger with the reply's intensity.
+      const amp = 0.025 + 0.05 * clamp(input.intensity, 0, 1);
+      openTarget += amp * this.wordKick * this.wordSign + 0.07 * this.stressKick;
+      openTarget += 0.02 * Math.sin(t * 5.3) * Math.sin(t * 2.1);
+      cutTarget -= 0.06 * this.wordKick;
+    } else if (input.state === 'speaking') {
+      openTarget += 0.05 * this.stressKick;
     }
-    this.open = approach(this.open, clamp(openTarget, 0, 1.4), dt, 0.15);
+    this.open = approach(this.open, clamp(openTarget, 0, 1.4), dt, 0.12);
+    this.crescent = approach(this.crescent, pose.crescent, dt, 0.13);
+    this.cut = approach(this.cut, clamp(cutTarget, 0.3, 0.95), dt, 0.12);
 
     // ---- Gaze -----------------------------------------------------------
     let gx = input.gaze.x;
@@ -280,9 +337,14 @@ export class EyeAnimator {
       gx /= len;
       gy /= len;
     }
-    const gazeTau = input.gazeMode === 'search' ? 0.35 : 0.08;
-    this.gazeX = approach(this.gazeX, gx, dt, gazeTau);
-    this.gazeY = approach(this.gazeY, gy, dt, gazeTau);
+    if (reduced) {
+      const gazeTau = input.gazeMode === 'search' ? 0.35 : 0.1;
+      this.gazeX = approach(this.gazeX, gx, dt, gazeTau);
+      this.gazeY = approach(this.gazeY, gy, dt, gazeTau);
+      this.jitterX = this.jitterY = this.wobbleX = 0;
+    } else {
+      this.tapeStep(t, gx, gy, input.gazeMode === 'search');
+    }
 
     // Whole-eye shift and tilt toward the face/cursor.
     const shiftTarget = tracking ? 1 : 0.4;
@@ -297,16 +359,16 @@ export class EyeAnimator {
 
     // ---- Pupil ----------------------------------------------------------
     const dil = input.gazeMode === 'face' ? faceDilation(input.faceSize) : 0;
-    let pupilTarget = (input.overrides?.pupil ?? expr.pupil) * (1 + dil);
+    let pupilTarget = (input.overrides?.pupil ?? pose.pupil) * (1 + dil);
     if (!reduced) pupilTarget += 0.012 * Math.sin(t * 0.9);
-    this.pupil = approach(this.pupil, clamp(pupilTarget, 0.5, 1.6), dt, 0.35);
+    this.pupil = approach(this.pupil, clamp(pupilTarget, 0.5, 1.6), dt, 0.3);
 
     // ---- VHS ------------------------------------------------------------
-    const vhs = clamp(input.vhs, 0, 1);
+    const vhs = vhsStrength(input.vhs);
     this.noise = approach(this.noise, input.state === 'error' ? 0.55 : 0, dt, 0.4);
     // Glitch slices: short bursts (a few frames) where a band of the picture shifts sideways.
     let glitchAmount = 0;
-    if (!reduced && vhs > 0) {
+    if (!reduced) {
       if (this.glitchEnd < 0 && t >= this.nextGlitchAt) {
         this.glitchEnd = t + this.rand(0.06, 0.18);
         this.nextGlitchJumpAt = t;
@@ -316,7 +378,7 @@ export class EyeAnimator {
           this.glitchEnd = -1;
           // More frequent when the VHS look is stronger or the eye is in error.
           const rate = 0.6 + vhs + this.noise * 2;
-          this.nextGlitchAt = t + this.rand(2.5, 8) / rate;
+          this.nextGlitchAt = t + this.rand(2.2, 7) / rate;
         } else {
           if (t >= this.nextGlitchJumpAt) {
             const { cy, halfWidth } = input.layout;
@@ -334,29 +396,40 @@ export class EyeAnimator {
       this.seed = this.random();
       this.nextSeedAt = t + (reduced ? 0.5 : 1 / 24);
     }
-    const flicker = reduced ? 0 : (this.random() - 0.5) * 0.03 * (vhs + this.noise);
+    const flicker = reduced ? 0 : (this.random() - 0.5) * 0.045 * (vhs + this.noise);
 
-    // ---- Layout ---------------------------------------------------------
+    // ---- Output -----------------------------------------------------------
     const f = this.frame;
     f.cx = approach(f.cx, input.layout.cx, dt, 0.18);
     f.cy = approach(f.cy, input.layout.cy, dt, 0.18);
     f.halfWidth = approach(f.halfWidth, input.layout.halfWidth, dt, 0.18);
 
-    f.gazeX = this.gazeX;
-    f.gazeY = this.gazeY;
-    f.openU = Math.max(0, this.open * (1 - blink));
-    // The lower lid follows a little: up when narrowed, down when wide (rounder eye).
-    const lower = 0.55 + 0.45 * Math.min(this.open, 1.1) + Math.max(0, this.open - 1.1) * 1.6;
-    f.openL = Math.max(0, lower * (1 - 0.8 * blink));
+    f.gazeX = this.gazeX + this.jitterX;
+    f.gazeY = this.gazeY + this.jitterY;
     f.pupil = this.pupil;
     f.tilt = this.tilt;
-    f.shiftX = this.shiftX;
+    f.shiftX = this.shiftX + this.wobbleX;
     f.shiftY = this.shiftY;
+
+    // Lids advance on film frames (every frame in reduced motion).
+    const film = Math.floor(t * FILM_FPS);
+    if (reduced || film !== this.filmFrame) {
+      this.filmFrame = film;
+      f.openU = Math.max(0, this.open * (1 - blink));
+      // The lower lid follows a little: up when narrowed, down when wide (rounder eye),
+      // and it deepens into the crescent's arc.
+      const lower = 0.55 + 0.45 * Math.min(this.open, 1.1) + Math.max(0, this.open - 1.1) * 1.6;
+      const lowerTarget = lower + (1.15 - lower) * this.crescent;
+      f.openL = Math.max(0, lowerTarget * (1 - 0.8 * blink * (1 - this.crescent)));
+      f.crescent = this.crescent;
+      // Blinking closes a crescent by pulling its upper edge down onto the lower lid.
+      f.cut = this.cut + (1 - this.cut) * blink;
+      f.ripple = rippleFor(this.open) * (1 - blink) * (1 - this.crescent);
+    }
     f.vhs = vhs;
     f.noise = this.noise;
     f.flicker = flicker;
     f.seed = this.seed;
-    f.ripple = rippleFor(this.open) * (1 - blink);
     f.glitchY = this.glitchY;
     f.glitchH = this.glitchH;
     f.glitchShift = this.glitchShift;
@@ -365,15 +438,44 @@ export class EyeAnimator {
     return f;
   }
 
-  private pickMood(listening: boolean): number {
-    const weights = MOODS.map((m) => (listening && m.open < 0.9 ? m.weight * 0.3 : m.weight));
-    const total = weights.reduce((a, b) => a + b, 0);
-    let r = this.random() * total;
-    for (let i = 0; i < MOODS.length; i++) {
-      r -= weights[i]!;
-      if (r <= 0) return MOODS[i]!.open;
+  /**
+   * Worn-tape gaze: the displayed gaze only changes on an irregular ~8-14 Hz
+   * clock, by a fraction of the way to the target, quantized and jittered. Now
+   * and then it holds, then snaps the rest of the way.
+   */
+  private tapeStep(t: number, gx: number, gy: number, searching: boolean): void {
+    if (t < this.nextTapeAt) return;
+    this.nextTapeAt = t + this.rand(0.07, 0.125);
+    const dx = gx - this.gazeX;
+    const dy = gy - this.gazeY;
+    const dist = Math.hypot(dx, dy);
+    if (t < this.holdUntil) {
+      // Holding: the picture sticks, only the tape jitters.
+    } else if (!searching && dist > 0.12 && this.random() < 0.1) {
+      this.holdUntil = t + this.rand(0.12, 0.35);
+      this.snapNext = true;
+    } else {
+      const k = this.snapNext ? 1 : searching ? this.rand(0.12, 0.3) : this.rand(0.35, 0.75);
+      this.snapNext = false;
+      const q = 0.015;
+      this.gazeX = Math.round((this.gazeX + dx * k) / q) * q;
+      this.gazeY = Math.round((this.gazeY + dy * k) / q) * q;
+      if (Math.abs(gx - this.gazeX) < q) this.gazeX = gx;
+      if (Math.abs(gy - this.gazeY) < q) this.gazeY = gy;
     }
-    return 1;
+    this.jitterX = (this.random() - 0.5) * 0.024;
+    this.jitterY = (this.random() - 0.5) * 0.016;
+    this.wobbleX = this.random() < 0.25 ? (this.random() - 0.5) * 0.012 : 0;
+  }
+
+  private pickMood(): EyePose | 'rest' {
+    const total = MOODS.reduce((a, m) => a + m.weight, 0);
+    let r = this.random() * total;
+    for (const m of MOODS) {
+      r -= m.weight;
+      if (r <= 0) return m.pose;
+    }
+    return 'rest';
   }
 
   private rand(lo: number, hi: number): number {
@@ -398,6 +500,8 @@ export class EyeAnimator {
       flicker: 0,
       seed: 0,
       ripple: 0,
+      crescent: 0,
+      cut: 0.42,
       glitchY: 0,
       glitchH: 0,
       glitchShift: 0,

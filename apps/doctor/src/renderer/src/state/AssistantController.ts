@@ -81,9 +81,7 @@ export class AssistantController {
   private readonly pushQueue: PushMessage[] = [];
   private readonly disposers: Array<() => void> = [];
   private unsubscribePush: (() => void) | null = null;
-  private subtitleTimer: number | null = null;
   private recoverTimer: number | null = null;
-  private subtitleSeq = 0;
   private visible = { main: true, widget: false };
   private lastShared = '';
   private disposed = false;
@@ -152,7 +150,6 @@ export class AssistantController {
     this.unsubscribePush?.();
     this.provider.dispose();
     for (const d of this.disposers.splice(0)) d();
-    if (this.subtitleTimer !== null) clearTimeout(this.subtitleTimer);
     if (this.recoverTimer !== null) clearTimeout(this.recoverTimer);
     declineAllConfirms();
   }
@@ -217,13 +214,37 @@ export class AssistantController {
     const descriptor = findProvider(settings.provider.id);
     try {
       this.provider = descriptor.create(this.providerContext(settings));
-      if (settings.permissions.ai) setDevice('ai', 'on', `${descriptor.name}`);
+      if (settings.permissions.ai) setDevice('ai', 'on', `${descriptor.name} ready`);
+      if (descriptor.needsApiKey) void this.checkApiKey(descriptor.id, descriptor.name);
     } catch (error) {
       this.provider = findProvider('mock').create(this.providerContext(settings));
       setDevice('ai', 'error', `${descriptor.name} failed to start: ${(error as Error).message}`);
     }
     this.providerKey = JSON.stringify(settings.provider);
     this.unsubscribePush = this.provider.onPush?.((m) => this.onPush(m)) ?? null;
+  }
+
+  /** Shows a missing key on the AI status dot before the first message fails. */
+  async checkApiKey(providerId: string, name: string): Promise<void> {
+    try {
+      const status = await this.bridge.invoke('secrets:status', providerId);
+      if (useApp.getState().settings.provider.id !== providerId) return;
+      if (!status.hasKey) {
+        setDevice(
+          'ai',
+          'error',
+          `No ${name} API key. Put ${status.envVar} in .env or add it in Settings.`,
+        );
+      } else if (useApp.getState().settings.permissions.ai) {
+        setDevice(
+          'ai',
+          'on',
+          `${name} ready${status.fromEnv ? ` (key from ${status.envVar})` : ''}`,
+        );
+      }
+    } catch {
+      /* status unavailable: the first request reports it */
+    }
   }
 
   get providerInstance(): AIProvider {
@@ -284,7 +305,7 @@ export class AssistantController {
 
   // ---- Conversation -------------------------------------------------------
 
-  /** Stops the current turn: request, speech and subtitles. */
+  /** Stops the current turn: request and speech. */
   interrupt(): void {
     this.turnId++;
     this.turnAbort?.abort();
@@ -294,10 +315,8 @@ export class AssistantController {
   }
 
   cancel(): void {
-    const status = useApp.getState().machine.status;
     this.interrupt();
     if (this.recorder.active) void this.stopRecording(false);
-    if (status === 'thinking' || status === 'speaking') this.fadeSubtitle(0);
     dispatch({ type: 'CANCEL' });
   }
 
@@ -361,8 +380,19 @@ export class AssistantController {
     const sentences = new SentenceBuffer();
     let assistantId: string | null = null;
     let chain: Promise<void> = Promise.resolve();
+    let queued = 0;
     const enqueue = (sentence: string): void => {
+      queued++;
       chain = chain.then(() => this.speakSentence(sentence, signal, id));
+    };
+    // The eye changes mood when the sentence that carries the change is spoken,
+    // not when the text streams in ahead of the speech.
+    const moodAt = (emotion: ChatMessage['emotion'], intensity: number): void => {
+      if (queued === 0) this.setEmotion(emotion, intensity);
+      else
+        chain = chain.then(() => {
+          if (!signal.aborted && id === this.turnId) this.setEmotion(emotion, intensity);
+        });
     };
     const appendText = (delta: string): void => {
       if (!delta) return;
@@ -387,10 +417,10 @@ export class AssistantController {
         if (event.type === 'text') {
           appendText(event.delta);
         } else if (event.type === 'emotion') {
-          this.setEmotion(event.emotion, event.intensity);
+          moodAt(event.emotion, event.intensity);
         } else {
-          this.setEmotion(event.emotion, event.intensity);
           if (!assistantId) appendText(event.text);
+          moodAt(event.emotion, event.intensity);
           if (assistantId)
             patchMessage(assistantId, { emotion: event.emotion, intensity: event.intensity });
         }
@@ -399,15 +429,17 @@ export class AssistantController {
       if (rest) enqueue(rest);
       await chain;
       if (signal.aborted || id !== this.turnId) return;
-      if (useApp.getState().settings.permissions.ai) setDevice('ai', 'on', 'AI ready');
+      if (useApp.getState().settings.permissions.ai)
+        setDevice('ai', 'on', `${findProvider(this.provider.id).name} ready`);
       dispatch({ type: 'SPEAK_END' });
-      this.fadeSubtitle(1400);
     } catch (error) {
       if (isAbortError(error) || id !== this.turnId) return;
       const err =
         error instanceof ProviderError
           ? error
           : new ProviderError((error as Error)?.message || 'Unknown error');
+      // Every provider failure shows on the AI dot; an unreachable network also on its own.
+      setDevice('ai', 'error', err.message);
       const offline = err.kind === 'network';
       this.fail(offline ? 'offline' : 'error', err.message, offline ? 'network' : 'ai');
     } finally {
@@ -416,7 +448,7 @@ export class AssistantController {
     }
   }
 
-  /** Speaks one sentence with subtitles; never rejects. */
+  /** Speaks one sentence; the eye follows its words. Never rejects. */
   private async speakSentence(sentence: string, signal: AbortSignal, id: number): Promise<void> {
     if (signal.aborted || id !== this.turnId) return;
     let speech: SpeechResult;
@@ -427,7 +459,7 @@ export class AssistantController {
       });
     } catch (error) {
       if (isAbortError(error) || signal.aborted) return;
-      console.warn('[doctor] speech failed, showing subtitles only', error);
+      console.warn('[doctor] speech failed, using estimated timings', error);
       const words = estimateWordTimings(sentence);
       speech = { audio: null, words, durationMs: timingsDuration(words) };
     }
@@ -442,43 +474,19 @@ export class AssistantController {
     }
     dispatch({ type: 'SPEAK_START' });
     useApp.setState({ attending: false });
-    if (this.subtitleTimer !== null) clearTimeout(this.subtitleTimer);
-    const subtitleId = ++this.subtitleSeq;
-    useApp.setState({
-      subtitle: {
-        id: subtitleId,
-        words: speech.words.map((w) => w.word),
-        visible: 0,
-        fading: false,
-      },
-    });
     const words = speech.words;
     await this.speech.play(
       speech,
       {
         onWord: (index) => {
           useApp.setState((s) => ({
-            subtitle:
-              s.subtitle && s.subtitle.id === subtitleId
-                ? { ...s.subtitle, visible: index + 1 }
-                : s.subtitle,
+            wordToken: s.wordToken + 1,
             stressToken: words[index]?.stress ? s.stressToken + 1 : s.stressToken,
           }));
         },
       },
       signal,
     );
-  }
-
-  private fadeSubtitle(delay: number): void {
-    if (this.subtitleTimer !== null) clearTimeout(this.subtitleTimer);
-    this.subtitleTimer = window.setTimeout(() => {
-      useApp.setState((s) => (s.subtitle ? { subtitle: { ...s.subtitle, fading: true } } : s));
-      this.subtitleTimer = window.setTimeout(() => {
-        this.subtitleTimer = null;
-        useApp.setState({ subtitle: null });
-      }, 700);
-    }, delay);
   }
 
   private setEmotion(emotion: ChatMessage['emotion'], intensity: number): void {
@@ -532,7 +540,6 @@ export class AssistantController {
       for (const part of parts) await this.speakSentence(part, abort.signal, id);
       if (abort.signal.aborted || id !== this.turnId) return;
       dispatch({ type: 'SPEAK_END' });
-      this.fadeSubtitle(1400);
     } catch (error) {
       if (!isAbortError(error)) console.error('[doctor] push message failed', error);
     } finally {
@@ -562,7 +569,6 @@ export class AssistantController {
   fail(reason: ErrorReason, message: string, device: PermissionKey | null): void {
     if (device) setDevice(device, 'error', message);
     this.interrupt();
-    this.fadeSubtitle(0);
     dispatch({ type: 'FAIL', reason, message });
     this.notice(message, true);
     this.clearRecoverTimer();
@@ -598,7 +604,6 @@ export class AssistantController {
   async startRecording(mode: 'toggle' | 'ptt'): Promise<void> {
     if (this.recorder.active || useApp.getState().recording) return;
     this.interrupt(); // barge-in: DOCTOR stops talking when you start
-    this.fadeSubtitle(0);
     useApp.setState({ recording: mode });
     setDevice('microphone', 'on', mode === 'ptt' ? 'Push-to-talk' : 'Listening');
     try {
@@ -628,6 +633,13 @@ export class AssistantController {
     this.bridge.send('mic:state', { muted: true });
     if (!send || blob.size === 0) {
       dispatch({ type: 'LISTEN_END' });
+      return;
+    }
+    if (this.provider.capabilities?.transcribe === false) {
+      dispatch({ type: 'LISTEN_END' });
+      this.notice(
+        `${findProvider(this.provider.id).name} cannot listen yet: speech input needs a provider with transcription. Type your message instead.`,
+      );
       return;
     }
     this.interrupt();
@@ -754,6 +766,10 @@ export class AssistantController {
       this.notice('Turn the camera on first.');
       return;
     }
+    if (this.provider.capabilities?.vision === false) {
+      this.notice(`${findProvider(this.provider.id).name} cannot see images.`);
+      return;
+    }
     const video = document.createElement('video');
     try {
       video.muted = true;
@@ -850,6 +866,7 @@ export class AssistantController {
       emotion: e.emotion,
       intensity: e.intensity,
       stressToken: s.stressToken,
+      wordToken: s.wordToken,
       blinkToken: s.blinkToken,
       vhsIntensity: s.settings.vhsIntensity,
       reducedMotion: reducedMotion(s),

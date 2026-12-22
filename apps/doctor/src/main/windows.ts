@@ -28,6 +28,12 @@ export class WindowManager {
   widget: BrowserWindow | null = null;
   quitting = false;
   micMuted = true;
+  /** Settings > corner widget: show the widget whenever the main window is out of sight. */
+  private widgetEnabled = false;
+  /** "Hide" from the widget menu: stays hidden until the main window is shown again. */
+  private widgetDismissed = false;
+  /** Until the main window has appeared once, startup must not flash the widget. */
+  private mainShownOnce = false;
   private cursorTimer: NodeJS.Timeout | null = null;
   private lastCursor = { x: Number.NaN, y: Number.NaN };
   private lastVisibility: WindowVisibility = { main: false, widget: false };
@@ -61,8 +67,21 @@ export class WindowManager {
     win.on('closed', () => {
       this.main = null;
     });
-    for (const evt of ['show', 'hide', 'minimize', 'restore'] as const) {
-      win.on(evt as 'show', () => this.broadcastVisibility());
+    // DOCTOR keeps watching from the corner: the widget appears whenever this
+    // window is minimized, hidden or closed (to the tray) and goes away when it returns.
+    for (const evt of ['show', 'restore', 'focus'] as const) {
+      win.on(evt as 'show', () => {
+        this.mainShownOnce = true;
+        this.widgetDismissed = false;
+        this.syncWidget(false);
+        this.broadcastVisibility();
+      });
+    }
+    for (const evt of ['hide', 'minimize'] as const) {
+      win.on(evt as 'hide', () => {
+        this.syncWidget(true);
+        this.broadcastVisibility();
+      });
     }
     void win.loadURL(pageUrl('index'));
     if (env.devtools) win.webContents.openDevTools({ mode: 'detach' });
@@ -94,7 +113,7 @@ export class WindowManager {
     win.setAlwaysOnTop(true, 'floating');
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
     this.widget = win;
-    win.once('ready-to-show', () => win.showInactive());
+    win.once('ready-to-show', () => this.syncWidget());
     win.on('closed', () => {
       this.widget = null;
       this.stopCursorPolling();
@@ -113,12 +132,40 @@ export class WindowManager {
     return win;
   }
 
-  setWidgetVisible(visible: boolean): void {
-    if (visible) {
-      const win = this.createWidget();
+  /** Turns the automatic corner widget on or off (Settings and tray). */
+  setWidgetEnabled(enabled: boolean): void {
+    this.widgetEnabled = enabled;
+    // Created up front (hidden) so it appears instantly when the main window goes away.
+    if (enabled) this.createWidget();
+    this.syncWidget();
+  }
+
+  /** "Hide" from the widget menu: gone until the main window has been shown again. */
+  dismissWidget(): void {
+    this.widgetDismissed = true;
+    this.syncWidget();
+  }
+
+  private mainOutOfSight(): boolean {
+    const m = this.main;
+    if (!this.mainShownOnce) return false;
+    return !m || m.isDestroyed() || !m.isVisible() || m.isMinimized();
+  }
+
+  /**
+   * Shows the widget exactly when it is enabled, not dismissed and the main
+   * window is out of sight. mainHidden overrides the window's own report for
+   * events that fire before the window manager has updated it.
+   */
+  private syncWidget(mainHidden = this.mainOutOfSight()): void {
+    if (this.quitting) return;
+    const want = this.widgetEnabled && !this.widgetDismissed && mainHidden;
+    const win = want ? this.createWidget() : this.widget;
+    if (!win || win.isDestroyed()) return;
+    if (want) {
       if (!win.isVisible() && !win.webContents.isLoading()) win.showInactive();
-    } else {
-      this.widget?.hide();
+    } else if (win.isVisible()) {
+      win.hide();
     }
   }
 

@@ -63,10 +63,10 @@ export function registerIpc(
   } = {
     'settings:get': () => settings.get(),
     'settings:update': (patch) => settings.update(patch),
-    'secrets:status': () => secrets.status(),
-    'secrets:setKey': (key) =>
-      typeof key === 'string' ? secrets.setKey(key) : fail('Invalid key.'),
-    'secrets:clearKey': () => secrets.clearKey(),
+    'secrets:status': (providerId) => secrets.status(String(providerId)),
+    'secrets:setKey': (providerId, key) =>
+      typeof key === 'string' ? secrets.setKey(String(providerId), key) : fail('Invalid key.'),
+    'secrets:clearKey': (providerId) => secrets.clearKey(String(providerId)),
     'fs:pickFile': () => pickFile(windows, settings),
     'screen:capture': async () => {
       if (!settings.get().permissions.screen) return fail('Screen access is off.');
@@ -163,7 +163,7 @@ export function registerIpc(
           windows.send('main', 'widget:menu', 'toggle-mute');
           break;
         case 'hide':
-          settings.update({ widgetEnabled: false });
+          windows.dismissWidget();
           break;
         case 'quit':
           quitApp(windows);

@@ -83,10 +83,7 @@ export function secureFetch(request: SecureRequest, signal?: AbortSignal): Promi
           cleanup();
           break;
         case 'error': {
-          const err = new ProviderError(
-            msg.message,
-            /abort/i.test(msg.message) ? 'aborted' : 'network',
-          );
+          const err = new ProviderError(msg.message, msg.kind);
           if (!settled) {
             settled = true;
             reject(err);

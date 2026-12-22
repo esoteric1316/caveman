@@ -6,7 +6,6 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { InputBar } from './components/InputBar';
 import { SettingsDialog } from './components/SettingsDialog';
 import { StatusBar } from './components/StatusBar';
-import { Subtitles } from './components/Subtitles';
 import { WebcamPreview } from './components/WebcamPreview';
 import type { EyeInputs } from './eye/animator';
 import { EyeView } from './eye/EyeView';
@@ -103,12 +102,14 @@ export function App(): React.JSX.Element {
       reducedMotion: reducedMotion(s),
       vhs: s.settings.vhsIntensity,
       stressToken: s.stressToken,
+      wordToken: s.wordToken,
       blinkToken: s.blinkToken + localBlinks.current,
       overrides: s.dev.enabled
         ? {
             open: s.dev.open ?? undefined,
             pupil: s.dev.pupil ?? undefined,
             gaze: s.dev.gaze ?? undefined,
+            pose: s.dev.pose ?? undefined,
           }
         : null,
       layout,
@@ -122,9 +123,6 @@ export function App(): React.JSX.Element {
       </ErrorBoundary>
       <ErrorBoundary name="Status bar">
         <StatusBar />
-      </ErrorBoundary>
-      <ErrorBoundary name="Subtitles" fallback={null}>
-        <Subtitles />
       </ErrorBoundary>
       <ErrorBoundary name="Webcam preview" fallback={null}>
         <WebcamPreview />

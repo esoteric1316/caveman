@@ -234,59 +234,6 @@ textarea {
   }
 }
 
-/* ---------- Subtitles ---------- */
-
-.subtitles {
-  position: absolute;
-  z-index: 2;
-  left: 0;
-  right: 0;
-  bottom: calc(var(--input-h) + 22px);
-  display: flex;
-  justify-content: center;
-  padding: 0 48px;
-  pointer-events: none;
-  transition:
-    left 450ms var(--ease),
-    right 450ms var(--ease),
-    opacity 600ms var(--ease);
-}
-
-.subtitles.with-chat {
-  right: calc(var(--chat-w) + 16px);
-}
-
-.subtitles.with-dev {
-  left: 306px;
-}
-
-.subtitles.is-fading {
-  opacity: 0;
-}
-
-.subtitles p {
-  margin: 0;
-  max-width: 720px;
-  text-align: center;
-  font-family: var(--serif);
-  font-size: 25px;
-  line-height: 1.35;
-  font-weight: 400;
-  color: #e6e7ee;
-  text-shadow: 0 0 14px rgba(5, 6, 15, 0.9);
-}
-
-.word {
-  animation: word-in 320ms var(--ease) both;
-}
-
-@keyframes word-in {
-  from {
-    opacity: 0;
-    filter: blur(1.5px);
-  }
-}
-
 /* ---------- Chat panel ---------- */
 
 .chat-panel {
@@ -861,10 +808,4 @@ input[type='checkbox'] {
   animation-duration: 1ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 1ms !important;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .app:not(.reduced-motion-off) .word {
-    animation: none;
-  }
 }

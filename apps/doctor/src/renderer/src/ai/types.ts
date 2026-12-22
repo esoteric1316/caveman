@@ -72,6 +72,8 @@ export interface AIProvider {
   readonly id: string;
   /** Whether the provider needs the network (DOCTOR shows OFFLINE without it). */
   readonly requiresNetwork: boolean;
+  /** What the provider can do beyond chat. Missing entries count as supported. */
+  readonly capabilities?: { transcribe?: boolean; vision?: boolean };
   sendMessage(history: readonly ChatMessage[], options: SendOptions): AsyncIterable<StreamEvent>;
   transcribe(audio: Blob, options?: { signal?: AbortSignal }): Promise<string>;
   speak(text: string, options?: { voice?: string; signal?: AbortSignal }): Promise<SpeechResult>;
@@ -114,8 +116,12 @@ export interface ProviderDescriptor {
   create(context: ProviderContext): AIProvider;
 }
 
+/**
+ * network: unreachable (the eye shows offline). auth: missing or rejected key.
+ * config: blocked by settings (permissions, base URL). The rest are API failures.
+ */
 export type ProviderErrorKind =
-  'network' | 'auth' | 'rate_limit' | 'server' | 'aborted' | 'unknown';
+  'network' | 'auth' | 'config' | 'rate_limit' | 'server' | 'aborted' | 'unknown';
 
 export class ProviderError extends Error {
   constructor(

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import type { PermissionKey, ReducedMotionSetting } from '@shared/types';
+import { useCallback, useEffect, useState } from 'react';
+import type { KeyStatus, PermissionKey, ReducedMotionSetting } from '@shared/types';
 import { PROVIDERS, findProvider } from '../ai/registry';
 import type { Voice } from '../ai/types';
 import { bridge, isElectron } from '../lib/bridge';
@@ -7,8 +7,6 @@ import { useController } from '../lib/ControllerContext';
 import { useApp } from '../state/store';
 import { PERMISSION_LABEL } from '../tools/ToolRunner';
 import { CloseIcon } from './Icons';
-
-type KeyStatus = { encryptionAvailable: boolean; hasKey: boolean; fromEnv: boolean };
 
 function Toggle(props: {
   label: string;
@@ -32,31 +30,41 @@ function Toggle(props: {
   );
 }
 
-function ApiKeySection(): React.JSX.Element {
+function ApiKeySection(props: {
+  providerId: string;
+  providerName: string;
+  onChanged: () => void;
+}): React.JSX.Element {
+  const { providerId, providerName, onChanged } = props;
   const [status, setStatus] = useState<KeyStatus | null>(null);
   const [key, setKey] = useState('');
   const [message, setMessage] = useState('');
 
-  const refresh = (): void => {
-    bridge.invoke('secrets:status').then(setStatus, () => setStatus(null));
-  };
-  useEffect(refresh, []);
+  const refresh = useCallback((): void => {
+    bridge.invoke('secrets:status', providerId).then(setStatus, () => setStatus(null));
+  }, [providerId]);
+  useEffect(() => {
+    setMessage('');
+    refresh();
+  }, [refresh]);
 
   const save = async (): Promise<void> => {
-    const r = await bridge.invoke('secrets:setKey', key);
+    const r = await bridge.invoke('secrets:setKey', providerId, key);
     setKey('');
     setMessage(r.ok ? 'Key saved, encrypted with the system keychain.' : r.error);
     refresh();
+    onChanged();
   };
   const clear = async (): Promise<void> => {
-    const r = await bridge.invoke('secrets:clearKey');
+    const r = await bridge.invoke('secrets:clearKey', providerId);
     setMessage(r.ok ? 'Stored key removed.' : r.error);
     refresh();
+    onChanged();
   };
 
   return (
     <div className="setting-block">
-      <span className="setting-label">API key</span>
+      <span className="setting-label">{providerName} API key</span>
       <span className="setting-hint mono">
         {!isElectron
           ? 'Available in the desktop app.'
@@ -64,9 +72,9 @@ function ApiKeySection(): React.JSX.Element {
             ? '…'
             : status.hasKey
               ? status.fromEnv
-                ? 'Using DOCTOR_API_KEY from the environment.'
+                ? `Using ${status.envVar} from the environment (.env).`
                 : 'A key is stored (encrypted).'
-              : 'No key stored.'}
+              : `No key. Put ${status.envVar} in .env, or paste it here.`}
         {status &&
           !status.encryptionAvailable &&
           ' Secure storage is unavailable; keys cannot be saved.'}
@@ -166,6 +174,7 @@ export function SettingsDialog(): React.JSX.Element | null {
               onChange={(e) => {
                 const next = findProvider(e.target.value);
                 update({
+                  providerChosen: true,
                   provider: {
                     id: next.id,
                     baseUrl: next.defaultBaseUrl ?? settings.provider.baseUrl,
@@ -181,7 +190,11 @@ export function SettingsDialog(): React.JSX.Element | null {
               ))}
             </select>
           </label>
-          <p className="setting-hint mono">{descriptor.description}</p>
+          <p className="setting-hint mono">
+            {descriptor.description}
+            {!settings.providerChosen &&
+              ' Chosen automatically: DeepSeek when its key is available, otherwise the mock.'}
+          </p>
           {descriptor.needsBaseUrl && (
             <>
               <label className="setting-row">
@@ -193,7 +206,10 @@ export function SettingsDialog(): React.JSX.Element | null {
                   onChange={(e) => setBaseUrl(e.target.value)}
                   onBlur={() =>
                     baseUrl !== settings.provider.baseUrl &&
-                    update({ provider: { ...settings.provider, baseUrl: baseUrl.trim() } })
+                    update({
+                      providerChosen: true,
+                      provider: { ...settings.provider, baseUrl: baseUrl.trim() },
+                    })
                   }
                 />
               </label>
@@ -205,14 +221,21 @@ export function SettingsDialog(): React.JSX.Element | null {
                   onChange={(e) => setModel(e.target.value)}
                   onBlur={() =>
                     model !== settings.provider.model &&
-                    update({ provider: { ...settings.provider, model: model.trim() } })
+                    update({
+                      providerChosen: true,
+                      provider: { ...settings.provider, model: model.trim() },
+                    })
                   }
                 />
               </label>
             </>
           )}
           {descriptor.needsApiKey ? (
-            <ApiKeySection />
+            <ApiKeySection
+              providerId={descriptor.id}
+              providerName={descriptor.name}
+              onChanged={() => void controller.checkApiKey(descriptor.id, descriptor.name)}
+            />
           ) : (
             <p className="setting-hint mono">This provider needs no API key.</p>
           )}
@@ -276,7 +299,8 @@ export function SettingsDialog(): React.JSX.Element | null {
 
           <h3 className="mono">Desktop widget</h3>
           <Toggle
-            label="Show widget"
+            label="Watch from the corner"
+            hint="The widget eye appears whenever this window is minimized or closed."
             checked={settings.widgetEnabled}
             onChange={(v) => update({ widgetEnabled: v })}
           />

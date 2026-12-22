@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { faceToGaze, pickLargest } from './faceMath';
-import { GazeController, SEARCH_DELAY_MS } from './gaze';
+import { GazeController, IDLE_SCAN_MS, SEARCH_DELAY_MS } from './gaze';
 import { OneEuroFilter } from './oneEuro';
 
 describe('face mapping', () => {
@@ -58,6 +58,16 @@ describe('GazeController', () => {
     const back = g.update(4000, { trackingActive: true, face, pointer: null });
     expect(back).toMatchObject({ mode: 'face', blink: true, faceSize: 0.3 });
     expect(g.update(4050, { trackingActive: true, face, pointer: null }).blink).toBe(false);
+  });
+
+  it('scans the room when the pointer stays still, and snaps back when it moves', () => {
+    const g = new GazeController(() => 0.9);
+    const still = { trackingActive: false, face: null, pointer: { x: 0.2, y: 0 } };
+    expect(g.update(0, still).mode).toBe('mouse');
+    expect(g.update(IDLE_SCAN_MS - 100, still).mode).toBe('mouse');
+    expect(g.update(IDLE_SCAN_MS + 100, still).mode).toBe('search');
+    const moved = { ...still, pointer: { x: -0.5, y: 0.1 } };
+    expect(g.update(IDLE_SCAN_MS + 200, moved)).toMatchObject({ mode: 'mouse', x: -0.5 });
   });
 
   it('does not blink for a single dropped frame', () => {
